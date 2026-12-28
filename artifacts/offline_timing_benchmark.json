@@ -1,0 +1,10 @@
+{
+  "simulated_test_rows": 4000,
+  "stylometry_feature_count": 228,
+  "stylometry_extract_sec": 22.67,
+  "skeleton_transform_sec": 0.64,
+  "total_cpu_feature_sec": 23.31,
+  "kaggle_9h_limit_sec": 32400,
+  "headroom_pct": 99.928,
+  "sample_skeleton_len": 1040
+}

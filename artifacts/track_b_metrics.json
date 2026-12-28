@@ -1,0 +1,669 @@
+{
+  "runtime_sec": 414.31,
+  "n_stylometry_features": 228,
+  "ablation": [
+    {
+      "name": "M1a_Stylometry_GBDT",
+      "balanced_accuracy": 0.28933,
+      "log_loss": 2.09579,
+      "lab_accuracy": 0.62356,
+      "recall_std": 0.108,
+      "worst_3_classes": [
+        {
+          "model": "kimi-k3",
+          "recall": 0.1467
+        },
+        {
+          "model": "glm-5.3-flash",
+          "recall": 0.1667
+        },
+        {
+          "model": "gpt-5.6-sol",
+          "recall": 0.1733
+        }
+      ],
+      "best_3_classes": [
+        {
+          "model": "gemini-3.1-pro-preview",
+          "recall": 0.5733
+        },
+        {
+          "model": "claude-opus-4-6",
+          "recall": 0.4533
+        },
+        {
+          "model": "gpt-6-astra",
+          "recall": 0.3933
+        }
+      ],
+      "per_class_recall": {
+        "claude-fable-5": 0.1879,
+        "claude-opus-4-6": 0.4533,
+        "claude-opus-4-8": 0.24,
+        "claude-opus-5": 0.38,
+        "claude-sonnet-5": 0.3467,
+        "gemini-3.1-pro-preview": 0.5733,
+        "gemini-3.6-flash": 0.2533,
+        "gemini-3.7-flash": 0.3467,
+        "gemini-3.8-flash": 0.2533,
+        "glm-5.3": 0.2067,
+        "glm-5.3-flash": 0.1667,
+        "gpt-5.5": 0.2867,
+        "gpt-5.6-luna": 0.24,
+        "gpt-5.6-sol": 0.1733,
+        "gpt-5.6-terra": 0.24,
+        "gpt-6-astra": 0.3933,
+        "kimi-k3": 0.1467,
+        "qwen3.8-max": 0.32
+      },
+      "intra_family": {
+        "OpenAI": {
+          "lab_recall": 0.6747,
+          "sibling_cond_acc": 0.3953
+        },
+        "Anthropic": {
+          "lab_recall": 0.6662,
+          "sibling_cond_acc": 0.483
+        },
+        "Google": {
+          "lab_recall": 0.8467,
+          "sibling_cond_acc": 0.4213
+        },
+        "ZAI": {
+          "lab_recall": 0.3333,
+          "sibling_cond_acc": 0.56
+        }
+      },
+      "length_bacc": {
+        "short_lt_90w": 0.235,
+        "mid_90_160w": 0.309,
+        "long_gt_160w": 0.3401
+      }
+    },
+    {
+      "name": "M1b_Skeleton_TFIDF_LogReg",
+      "balanced_accuracy": 0.31152,
+      "log_loss": 2.21055,
+      "lab_accuracy": 0.66321,
+      "recall_std": 0.1391,
+      "worst_3_classes": [
+        {
+          "model": "claude-fable-5",
+          "recall": 0.1141
+        },
+        {
+          "model": "glm-5.3-flash",
+          "recall": 0.14
+        },
+        {
+          "model": "claude-opus-4-8",
+          "recall": 0.1667
+        }
+      ],
+      "best_3_classes": [
+        {
+          "model": "gemini-3.1-pro-preview",
+          "recall": 0.6667
+        },
+        {
+          "model": "gpt-6-astra",
+          "recall": 0.5133
+        },
+        {
+          "model": "claude-opus-5",
+          "recall": 0.5067
+        }
+      ],
+      "per_class_recall": {
+        "claude-fable-5": 0.1141,
+        "claude-opus-4-6": 0.4133,
+        "claude-opus-4-8": 0.1667,
+        "claude-opus-5": 0.5067,
+        "claude-sonnet-5": 0.34,
+        "gemini-3.1-pro-preview": 0.6667,
+        "gemini-3.6-flash": 0.2533,
+        "gemini-3.7-flash": 0.38,
+        "gemini-3.8-flash": 0.3133,
+        "glm-5.3": 0.1867,
+        "glm-5.3-flash": 0.14,
+        "gpt-5.5": 0.28,
+        "gpt-5.6-luna": 0.26,
+        "gpt-5.6-sol": 0.2467,
+        "gpt-5.6-terra": 0.22,
+        "gpt-6-astra": 0.5133,
+        "kimi-k3": 0.2667,
+        "qwen3.8-max": 0.34
+      },
+      "intra_family": {
+        "OpenAI": {
+          "lab_recall": 0.7307,
+          "sibling_cond_acc": 0.4161
+        },
+        "Anthropic": {
+          "lab_recall": 0.6676,
+          "sibling_cond_acc": 0.462
+        },
+        "Google": {
+          "lab_recall": 0.9233,
+          "sibling_cond_acc": 0.4368
+        },
+        "ZAI": {
+          "lab_recall": 0.3233,
+          "sibling_cond_acc": 0.5052
+        }
+      },
+      "length_bacc": {
+        "short_lt_90w": 0.2566,
+        "mid_90_160w": 0.3256,
+        "long_gt_160w": 0.3813
+      }
+    },
+    {
+      "name": "M1c_MultiView_TFIDF_LogReg",
+      "balanced_accuracy": 0.39894,
+      "log_loss": 1.80341,
+      "lab_accuracy": 0.72249,
+      "recall_std": 0.1664,
+      "worst_3_classes": [
+        {
+          "model": "claude-fable-5",
+          "recall": 0.1477
+        },
+        {
+          "model": "glm-5.3-flash",
+          "recall": 0.1933
+        },
+        {
+          "model": "glm-5.3",
+          "recall": 0.22
+        }
+      ],
+      "best_3_classes": [
+        {
+          "model": "gemini-3.1-pro-preview",
+          "recall": 0.74
+        },
+        {
+          "model": "gpt-6-astra",
+          "recall": 0.6667
+        },
+        {
+          "model": "claude-opus-5",
+          "recall": 0.6467
+        }
+      ],
+      "per_class_recall": {
+        "claude-fable-5": 0.1477,
+        "claude-opus-4-6": 0.5267,
+        "claude-opus-4-8": 0.3333,
+        "claude-opus-5": 0.6467,
+        "claude-sonnet-5": 0.4333,
+        "gemini-3.1-pro-preview": 0.74,
+        "gemini-3.6-flash": 0.4467,
+        "gemini-3.7-flash": 0.42,
+        "gemini-3.8-flash": 0.32,
+        "glm-5.3": 0.22,
+        "glm-5.3-flash": 0.1933,
+        "gpt-5.5": 0.3933,
+        "gpt-5.6-luna": 0.36,
+        "gpt-5.6-sol": 0.2733,
+        "gpt-5.6-terra": 0.2333,
+        "gpt-6-astra": 0.6667,
+        "kimi-k3": 0.28,
+        "qwen3.8-max": 0.5467
+      },
+      "intra_family": {
+        "OpenAI": {
+          "lab_recall": 0.7987,
+          "sibling_cond_acc": 0.4825
+        },
+        "Anthropic": {
+          "lab_recall": 0.7009,
+          "sibling_cond_acc": 0.5962
+        },
+        "Google": {
+          "lab_recall": 0.9633,
+          "sibling_cond_acc": 0.5
+        },
+        "ZAI": {
+          "lab_recall": 0.4133,
+          "sibling_cond_acc": 0.5
+        }
+      },
+      "length_bacc": {
+        "short_lt_90w": 0.3152,
+        "mid_90_160w": 0.4342,
+        "long_gt_160w": 0.476
+      }
+    },
+    {
+      "name": "M1d_MultiView_TFIDF_CalSVC",
+      "balanced_accuracy": 0.38409,
+      "log_loss": 1.99815,
+      "lab_accuracy": 0.70433,
+      "recall_std": 0.2403,
+      "worst_3_classes": [
+        {
+          "model": "claude-fable-5",
+          "recall": 0.0336
+        },
+        {
+          "model": "glm-5.3-flash",
+          "recall": 0.0867
+        },
+        {
+          "model": "gpt-5.6-sol",
+          "recall": 0.1
+        }
+      ],
+      "best_3_classes": [
+        {
+          "model": "gemini-3.1-pro-preview",
+          "recall": 0.8467
+        },
+        {
+          "model": "gpt-6-astra",
+          "recall": 0.7867
+        },
+        {
+          "model": "claude-opus-5",
+          "recall": 0.76
+        }
+      ],
+      "per_class_recall": {
+        "claude-fable-5": 0.0336,
+        "claude-opus-4-6": 0.6133,
+        "claude-opus-4-8": 0.24,
+        "claude-opus-5": 0.76,
+        "claude-sonnet-5": 0.4267,
+        "gemini-3.1-pro-preview": 0.8467,
+        "gemini-3.6-flash": 0.3867,
+        "gemini-3.7-flash": 0.3933,
+        "gemini-3.8-flash": 0.2867,
+        "glm-5.3": 0.1933,
+        "glm-5.3-flash": 0.0867,
+        "gpt-5.5": 0.3133,
+        "gpt-5.6-luna": 0.34,
+        "gpt-5.6-sol": 0.1,
+        "gpt-5.6-terra": 0.1867,
+        "gpt-6-astra": 0.7867,
+        "kimi-k3": 0.3,
+        "qwen3.8-max": 0.62
+      },
+      "intra_family": {
+        "OpenAI": {
+          "lab_recall": 0.728,
+          "sibling_cond_acc": 0.4744
+        },
+        "Anthropic": {
+          "lab_recall": 0.753,
+          "sibling_cond_acc": 0.5514
+        },
+        "Google": {
+          "lab_recall": 0.9517,
+          "sibling_cond_acc": 0.5026
+        },
+        "ZAI": {
+          "lab_recall": 0.2733,
+          "sibling_cond_acc": 0.5122
+        }
+      },
+      "length_bacc": {
+        "short_lt_90w": 0.3078,
+        "mid_90_160w": 0.4224,
+        "long_gt_160w": 0.4573
+      }
+    },
+    {
+      "name": "M1e_SVD_NoLEACE_LogReg",
+      "balanced_accuracy": 0.33043,
+      "log_loss": 2.74667,
+      "lab_accuracy": 0.67136,
+      "recall_std": 0.1135,
+      "worst_3_classes": [
+        {
+          "model": "claude-fable-5",
+          "recall": 0.1544
+        },
+        {
+          "model": "gpt-5.6-sol",
+          "recall": 0.1733
+        },
+        {
+          "model": "glm-5.3-flash",
+          "recall": 0.18
+        }
+      ],
+      "best_3_classes": [
+        {
+          "model": "gemini-3.1-pro-preview",
+          "recall": 0.5667
+        },
+        {
+          "model": "gpt-6-astra",
+          "recall": 0.5133
+        },
+        {
+          "model": "claude-opus-4-6",
+          "recall": 0.4667
+        }
+      ],
+      "per_class_recall": {
+        "claude-fable-5": 0.1544,
+        "claude-opus-4-6": 0.4667,
+        "claude-opus-4-8": 0.26,
+        "claude-opus-5": 0.4533,
+        "claude-sonnet-5": 0.3467,
+        "gemini-3.1-pro-preview": 0.5667,
+        "gemini-3.6-flash": 0.3267,
+        "gemini-3.7-flash": 0.3467,
+        "gemini-3.8-flash": 0.3267,
+        "glm-5.3": 0.2333,
+        "glm-5.3-flash": 0.18,
+        "gpt-5.5": 0.3267,
+        "gpt-5.6-luna": 0.3133,
+        "gpt-5.6-sol": 0.1733,
+        "gpt-5.6-terra": 0.2667,
+        "gpt-6-astra": 0.5133,
+        "kimi-k3": 0.2733,
+        "qwen3.8-max": 0.42
+      },
+      "intra_family": {
+        "OpenAI": {
+          "lab_recall": 0.7387,
+          "sibling_cond_acc": 0.4314
+        },
+        "Anthropic": {
+          "lab_recall": 0.6582,
+          "sibling_cond_acc": 0.5112
+        },
+        "Google": {
+          "lab_recall": 0.905,
+          "sibling_cond_acc": 0.4328
+        },
+        "ZAI": {
+          "lab_recall": 0.3933,
+          "sibling_cond_acc": 0.5254
+        }
+      },
+      "length_bacc": {
+        "short_lt_90w": 0.2962,
+        "mid_90_160w": 0.3445,
+        "long_gt_160w": 0.3671
+      }
+    },
+    {
+      "name": "M1f_SVD_LEACE_LogReg",
+      "balanced_accuracy": 0.32303,
+      "log_loss": 2.53725,
+      "lab_accuracy": 0.67506,
+      "recall_std": 0.1079,
+      "worst_3_classes": [
+        {
+          "model": "claude-fable-5",
+          "recall": 0.1745
+        },
+        {
+          "model": "glm-5.3",
+          "recall": 0.2
+        },
+        {
+          "model": "glm-5.3-flash",
+          "recall": 0.2
+        }
+      ],
+      "best_3_classes": [
+        {
+          "model": "gemini-3.1-pro-preview",
+          "recall": 0.54
+        },
+        {
+          "model": "gpt-6-astra",
+          "recall": 0.4867
+        },
+        {
+          "model": "claude-opus-4-6",
+          "recall": 0.48
+        }
+      ],
+      "per_class_recall": {
+        "claude-fable-5": 0.1745,
+        "claude-opus-4-6": 0.48,
+        "claude-opus-4-8": 0.24,
+        "claude-opus-5": 0.44,
+        "claude-sonnet-5": 0.34,
+        "gemini-3.1-pro-preview": 0.54,
+        "gemini-3.6-flash": 0.3067,
+        "gemini-3.7-flash": 0.32,
+        "gemini-3.8-flash": 0.2933,
+        "glm-5.3": 0.2,
+        "glm-5.3-flash": 0.2,
+        "gpt-5.5": 0.3067,
+        "gpt-5.6-luna": 0.3267,
+        "gpt-5.6-sol": 0.2133,
+        "gpt-5.6-terra": 0.2333,
+        "gpt-6-astra": 0.4867,
+        "kimi-k3": 0.2733,
+        "qwen3.8-max": 0.44
+      },
+      "intra_family": {
+        "OpenAI": {
+          "lab_recall": 0.7333,
+          "sibling_cond_acc": 0.4273
+        },
+        "Anthropic": {
+          "lab_recall": 0.6676,
+          "sibling_cond_acc": 0.502
+        },
+        "Google": {
+          "lab_recall": 0.915,
+          "sibling_cond_acc": 0.3989
+        },
+        "ZAI": {
+          "lab_recall": 0.3867,
+          "sibling_cond_acc": 0.5172
+        }
+      },
+      "length_bacc": {
+        "short_lt_90w": 0.2876,
+        "mid_90_160w": 0.3303,
+        "long_gt_160w": 0.3671
+      }
+    },
+    {
+      "name": "M1g_Hybrid_Sty_Sparse_GBDT",
+      "balanced_accuracy": 0.3119,
+      "log_loss": 1.96518,
+      "lab_accuracy": 0.66877,
+      "recall_std": 0.13,
+      "worst_3_classes": [
+        {
+          "model": "claude-fable-5",
+          "recall": 0.1208
+        },
+        {
+          "model": "gpt-5.5",
+          "recall": 0.1667
+        },
+        {
+          "model": "glm-5.3",
+          "recall": 0.1733
+        }
+      ],
+      "best_3_classes": [
+        {
+          "model": "gemini-3.1-pro-preview",
+          "recall": 0.64
+        },
+        {
+          "model": "claude-opus-5",
+          "recall": 0.46
+        },
+        {
+          "model": "claude-opus-4-6",
+          "recall": 0.4533
+        }
+      ],
+      "per_class_recall": {
+        "claude-fable-5": 0.1208,
+        "claude-opus-4-6": 0.4533,
+        "claude-opus-4-8": 0.2867,
+        "claude-opus-5": 0.46,
+        "claude-sonnet-5": 0.32,
+        "gemini-3.1-pro-preview": 0.64,
+        "gemini-3.6-flash": 0.3267,
+        "gemini-3.7-flash": 0.3733,
+        "gemini-3.8-flash": 0.2533,
+        "glm-5.3": 0.1733,
+        "glm-5.3-flash": 0.2267,
+        "gpt-5.5": 0.1667,
+        "gpt-5.6-luna": 0.26,
+        "gpt-5.6-sol": 0.18,
+        "gpt-5.6-terra": 0.2267,
+        "gpt-6-astra": 0.4333,
+        "kimi-k3": 0.2667,
+        "qwen3.8-max": 0.4467
+      },
+      "intra_family": {
+        "OpenAI": {
+          "lab_recall": 0.6853,
+          "sibling_cond_acc": 0.3696
+        },
+        "Anthropic": {
+          "lab_recall": 0.7009,
+          "sibling_cond_acc": 0.4686
+        },
+        "Google": {
+          "lab_recall": 0.935,
+          "sibling_cond_acc": 0.426
+        },
+        "ZAI": {
+          "lab_recall": 0.3267,
+          "sibling_cond_acc": 0.6122
+        }
+      },
+      "length_bacc": {
+        "short_lt_90w": 0.2587,
+        "mid_90_160w": 0.3344,
+        "long_gt_160w": 0.363
+      }
+    },
+    {
+      "name": "M1_TrackB_MetaStacker",
+      "balanced_accuracy": 0.41155,
+      "log_loss": 1.70509,
+      "lab_accuracy": 0.73657,
+      "recall_std": 0.1805,
+      "worst_3_classes": [
+        {
+          "model": "glm-5.3-flash",
+          "recall": 0.1667
+        },
+        {
+          "model": "claude-fable-5",
+          "recall": 0.1745
+        },
+        {
+          "model": "glm-5.3",
+          "recall": 0.22
+        }
+      ],
+      "best_3_classes": [
+        {
+          "model": "gemini-3.1-pro-preview",
+          "recall": 0.8
+        },
+        {
+          "model": "gpt-6-astra",
+          "recall": 0.6933
+        },
+        {
+          "model": "claude-opus-5",
+          "recall": 0.6733
+        }
+      ],
+      "per_class_recall": {
+        "claude-fable-5": 0.1745,
+        "claude-opus-4-6": 0.5867,
+        "claude-opus-4-8": 0.3533,
+        "claude-opus-5": 0.6733,
+        "claude-sonnet-5": 0.44,
+        "gemini-3.1-pro-preview": 0.8,
+        "gemini-3.6-flash": 0.4267,
+        "gemini-3.7-flash": 0.4267,
+        "gemini-3.8-flash": 0.32,
+        "glm-5.3": 0.22,
+        "glm-5.3-flash": 0.1667,
+        "gpt-5.5": 0.3733,
+        "gpt-5.6-luna": 0.3733,
+        "gpt-5.6-sol": 0.24,
+        "gpt-5.6-terra": 0.2467,
+        "gpt-6-astra": 0.6933,
+        "kimi-k3": 0.3267,
+        "qwen3.8-max": 0.5667
+      },
+      "intra_family": {
+        "OpenAI": {
+          "lab_recall": 0.7907,
+          "sibling_cond_acc": 0.4874
+        },
+        "Anthropic": {
+          "lab_recall": 0.7623,
+          "sibling_cond_acc": 0.5849
+        },
+        "Google": {
+          "lab_recall": 0.9633,
+          "sibling_cond_acc": 0.5121
+        },
+        "ZAI": {
+          "lab_recall": 0.3733,
+          "sibling_cond_acc": 0.5179
+        }
+      },
+      "length_bacc": {
+        "short_lt_90w": 0.3346,
+        "mid_90_160w": 0.4447,
+        "long_gt_160w": 0.4831
+      }
+    }
+  ],
+  "postprocessing": {
+    "raw_oof_bacc": 0.41155,
+    "nested_temp_bias_bacc": 0.40081,
+    "delta_nested_bias": -0.01073,
+    "mean_temperature": 0.8496,
+    "mean_logit_bias": [
+      0.2363,
+      0.1563,
+      0.1296,
+      -0.097,
+      0.1696,
+      -0.0837,
+      0.1296,
+      -0.4304,
+      -0.0837,
+      0.023,
+      -0.1904,
+      -0.0304,
+      -0.0037,
+      -0.057,
+      0.1563,
+      0.1963,
+      -0.2304,
+      0.0096
+    ],
+    "sinkhorn_uniform_oof": {
+      "damping_0.00": 0.41155,
+      "damping_0.10": 0.41563,
+      "damping_0.20": 0.41711,
+      "damping_0.35": 0.41859
+    },
+    "sinkhorn_skewed_stress": {
+      "damping_0.00": 0.41517,
+      "damping_0.10": 0.4126,
+      "damping_0.20": 0.40902,
+      "damping_0.35": 0.40416
+    },
+    "use_bias_postprocess": false
+  }
+}

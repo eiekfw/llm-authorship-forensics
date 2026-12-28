@@ -1,0 +1,152 @@
+1
+00:00:00,450 --> 00:00:03,714
+Can you tell which of eighteen
+frontier LLMs wrote a single plain-text
+
+2
+00:00:03,714 --> 00:00:05,113
+paragraph on an unseen prompt?
+
+3
+00:00:05,393 --> 00:00:08,659
+This is the Authorship Forensics
+Stack for Kaggle's Name That LLM
+
+4
+00:00:08,659 --> 00:00:11,925
+competition — a leak-free, four-track
+ensemble separating writing
+
+5
+00:00:11,925 --> 00:00:13,432
+fingerprints from topic noise.
+
+6
+00:00:13,712 --> 00:00:17,963
+Every metric here comes from authentic
+five-fold Stratified Group K-Fold
+
+7
+00:00:17,963 --> 00:00:22,214
+out-of-fold predictions across 2,699
+passages, with zero prompt overlap.
+
+8
+00:00:22,495 --> 00:00:26,419
+Clicking any off-diagonal cell opens
+real misclassified passages with inline
+
+9
+00:00:26,419 --> 00:00:30,188
+typographic highlights, pinpointing
+sibling collisions and straight-quote
+
+10
+00:00:30,188 --> 00:00:31,943
+overlap between Anthropic and ZAI.
+
+11
+00:00:32,223 --> 00:00:36,548
+Real EDA revealed sharp typographic
+splits: Anthropic and ZAI emit zero
+
+12
+00:00:36,548 --> 00:00:40,933
+curly quotes, whereas OpenAI relies
+almost entirely on curly typography.
+
+13
+00:00:41,213 --> 00:00:45,525
+Inside Claude itself, only Opus 4.6
+and Opus 5 use spaced em-dashes. We
+
+14
+00:00:45,525 --> 00:00:47,954
+prepend a typographic sentinel prefix so
+
+15
+00:00:47,954 --> 00:00:50,504
+neural tokenizers never erase these clues.
+
+16
+00:00:50,784 --> 00:00:55,258
+To defeat topic overfitting, applying
+closed-form LEACE prompt erasure to
+
+17
+00:00:55,258 --> 00:00:59,792
+L2-normalized Qwen2.5-3B embeddings
+jumped standalone balanced accuracy by
+
+18
+00:00:59,792 --> 00:01:01,570
+over eight percentage points.
+
+19
+00:01:01,850 --> 00:01:06,463
+Fusing those erased embeddings directly
+with four-view sparse TF-IDF and 228
+
+20
+00:01:06,463 --> 00:01:09,013
+stylometry features created a single joint
+
+21
+00:01:09,013 --> 00:01:11,562
+model beating our entire Phase 2 ensemble.
+
+22
+00:01:11,842 --> 00:01:17,193
+Stacking all orthogonal tracks lifted
+five-fold balanced accuracy from 43.04
+
+23
+00:01:17,193 --> 00:01:22,403
+to 46.27 percent, cut log-loss to
+1.526, and improved every passage length
+
+24
+00:01:22,403 --> 00:01:24,304
+bucket and multi-model lab.
+
+25
+00:01:24,584 --> 00:01:29,153
+In our live counterfactual lab,
+conservative damped Sinkhorn immediately
+
+26
+00:01:29,153 --> 00:01:33,723
+lifts balanced accuracy across all
+2,699 passages to 46.67 percent while
+
+27
+00:01:33,723 --> 00:01:35,309
+tightening recall spread.
+
+28
+00:01:35,589 --> 00:01:39,258
+Prior-shift stress tests verify damped
+Sinkhorn wins under both uniform and
+
+29
+00:01:39,258 --> 00:01:40,872
+heavily skewed test distributions
+
+30
+00:01:40,872 --> 00:01:43,024
+— preventing public leaderboard overfitting.
+
+31
+00:01:43,304 --> 00:01:47,017
+With our Colab Pro GPU pipeline and
+100 percent offline Kaggle notebook
+
+32
+00:01:47,017 --> 00:01:50,940
+running 4,000 test passages well inside
+the nine-hour limit, the Authorship
+
+33
+00:01:50,940 --> 00:01:53,607
+Forensics Stack is open-source
+and ready to deploy.
