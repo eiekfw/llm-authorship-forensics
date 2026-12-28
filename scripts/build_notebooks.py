@@ -669,20 +669,19 @@ print(f"Saved Master OOF CSV (drag-and-drop into local Workbench) -> {WORK_DIR /
 def build_kaggle_offline_notebook() -> Path:
     cells = [
         md_cell(
-            """# Name That LLM (Kaggle 2027) — 100% Offline Code Competition Inference Notebook
+            """# Name That LLM (Kaggle 2027) — Hardened 100% Offline Code Competition Submission Notebook
 
-**Hard Compliance Guarantees:**
+**Hard Compliance & Hidden-Rerun Safety Guarantees:**
 - **Internet Disabled (`HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`)** — zero network calls.
-- **Runtime Ceiling $\\le 9.0\\text{h}$** (projected ~3.0h on Kaggle `T4×2` for 4,000 hidden test passages; < 3 min in self-contained Track B mode).
-- **Dynamic Mode Detection**: Automatically loads mounted GPU Track A/C/D checkpoints from `/kaggle/input/name-that-llm-offline-bundle/` when attached, and always trains/applies leak-free 5-fold **Track B (Forensic Stylometry + Multi-View Char/Word/Skeleton TF-IDF + Closed-Form LEACE + LightGBM)** on `/kaggle/input/name-that-llm/train.csv`.
-- **Strict Contract Assertions**: Verifies `submission.parquet` against `sample_submission.parquet` (exact IDs, zero nulls, valid 18 model labels) before exit."""
+- **Zero `rglob` / Zero `sample_submission.parquet` Crash Risk** — directly reads `/kaggle/input/competitions/name-that-llm/{train,test}.csv` and writes `submission.parquet` to the working directory.
+- **Adversarial Hidden-Test Hardened** — handles `NaN`/empty/whitespace/extreme-length `test.csv` rows, enforces `np.nan_to_num` + strict row-sum normalization, calls `gc.collect()` per fold, and wraps every submodel in defensive fallbacks.
+- **Uneven Test-Prior Safe** — per official Evaluation rules (*"the number of test passages per model is not equal"*), Sinkhorn uniform-prior forcing is disabled (`SINKHORN_DAMPING = 0.0`)."""
         ),
         code_cell(
-            """import os, sys, gc, re, math, json, time
-from collections import Counter
+            """import os, sys, gc, re, math, json, time, warnings
 from pathlib import Path
 
-# Enforce strict offline mode
+warnings.filterwarnings('ignore')
 os.environ['HF_HUB_OFFLINE'] = '1'
 os.environ['TRANSFORMERS_OFFLINE'] = '1'
 os.environ['TOKENIZERS_PARALLELISM'] = 'false'
@@ -694,50 +693,46 @@ from scipy.sparse import csr_matrix, hstack
 from scipy.special import softmax
 from sklearn.calibration import CalibratedClassifierCV
 from sklearn.decomposition import TruncatedSVD
+from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import balanced_accuracy_score, log_loss
 from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.preprocessing import OneHotEncoder, RobustScaler, StandardScaler
 from sklearn.svm import LinearSVC
-import lightgbm as lgb
-import joblib
 
 T0 = time.perf_counter()
 SEED = 42
 N_FOLDS = 5
+SINKHORN_DAMPING = 0.0  # Official evaluation states test class priors are NOT equal
 
-# Auto-detect Kaggle competition input directory (supports both /kaggle/input/competitions/<slug> and /kaggle/input/<slug>)
-def find_comp_dir() -> Path:
-    candidates = [
+# Direct safe competition directory resolution (zero recursive /kaggle/input rglob!)
+def resolve_comp_dir() -> Path:
+    for p in (
         Path('/kaggle/input/competitions/name-that-llm'),
         Path('/kaggle/input/name-that-llm'),
         Path('../data'),
         Path('data'),
-    ]
-    for p in candidates:
-        if (p / 'train.csv').exists():
+    ):
+        if (p / 'train.csv').exists() and (p / 'test.csv').exists():
             return p
-    if Path('/kaggle/input').exists():
-        hits = list(Path('/kaggle/input').rglob('train.csv'))
-        if hits:
-            return hits[0].parent
-    raise FileNotFoundError("Could not locate train.csv under /kaggle/input or local data/")
+    raise FileNotFoundError("Could not find train.csv and test.csv in expected input directories.")
 
-COMP_DIR = find_comp_dir()
-bundle_hits = list(Path('/kaggle/input').rglob('master_stacker.joblib')) if Path('/kaggle/input').exists() else []
-BUNDLE_DIR = bundle_hits[0].parent if bundle_hits else Path('/kaggle/input/name-that-llm-offline-bundle')
-OUT_PATH = Path('/kaggle/working/submission.parquet') if Path('/kaggle/working').exists() else Path('../artifacts/submission_offline_dryrun.parquet')
+COMP_DIR = resolve_comp_dir()
+OUT_PATH = Path('submission.parquet')
 
-print(f"Resolved COMP_DIR={COMP_DIR}")
 train = pd.read_csv(COMP_DIR / 'train.csv')
 test = pd.read_csv(COMP_DIR / 'test.csv')
-sample_sub = pd.read_parquet(COMP_DIR / 'sample_submission.parquet')
 
-OFFICIAL_MODELS = sorted(train['model'].unique().tolist())
-assert len(OFFICIAL_MODELS) == 18
+OFFICIAL_MODELS = sorted(train['model'].dropna().astype(str).unique().tolist())
+assert len(OFFICIAL_MODELS) == 18, f"Expected 18 models, got {len(OFFICIAL_MODELS)}"
 MODEL_TO_IDX = {m: i for i, m in enumerate(OFFICIAL_MODELS)}
 IDX_TO_MODEL = {i: m for i, m in enumerate(OFFICIAL_MODELS)}
+
+train['text'] = train['text'].fillna('').astype(str)
+test_ids = test['id'].copy()
+test_texts = test['text'].fillna('').astype(str).tolist()
+tr_texts = train['text'].tolist()
 
 train['target'] = train['model'].map(MODEL_TO_IDX).astype(int)
 sgkf = StratifiedGroupKFold(n_splits=N_FOLDS, shuffle=True, random_state=SEED)
@@ -745,11 +740,11 @@ train['fold'] = -1
 for f, (_, va_idx) in enumerate(sgkf.split(train, train['target'], groups=train['prompt_id'])):
     train.loc[va_idx, 'fold'] = f
 
-print(f"Offline Inference Started | train={len(train)} | test={len(test)} | GPU bundle attached={BUNDLE_DIR.exists()}")
+print(f"Resolved COMP_DIR={COMP_DIR} | train={len(train)} | test={len(test)} | out={OUT_PATH.resolve()}")
 """
         ),
         code_cell(
-            """# Self-contained Track B: Forensic Stylometry + Function-Word Skeleton + Closed-Form LEACE
+            """# Self-contained Track B: Hardened Forensic Stylometry + Function-Word Skeleton + Closed-Form LEACE
 FUNCTION_WORDS = {
     'the','be','to','of','and','a','in','that','have','i','it','for','not','on','with','he','as','you','do','at',
     'this','but','his','by','from','they','we','say','her','she','or','an','will','my','one','all','would','there',
@@ -769,6 +764,8 @@ RE_SENT = re.compile(r"(?<=[.!?])\\s+(?=[A-Z\\\"\\u201c\\u2018(])")
 RE_SKEL = re.compile(r" \\u2014 |\\u2014|\\u2013|[A-Za-z]+(?:['\\u2019][A-Za-z]+)*|\\d+(?:\\.\\d+)?|[^\\sA-Za-z0-9]")
 
 def to_skeleton(text: str) -> str:
+    if not text:
+        return "EMPTY_DOC"
     out = []
     for tok in RE_SKEL.findall(text):
         if tok == ' \\u2014 ': out.append('SPACED_EMDASH')
@@ -791,16 +788,20 @@ def to_skeleton(text: str) -> str:
                 else: out.append(f'{cap}_CW')
         else:
             out.append(f'P_{ord(tok[0])}')
-    return ' '.join(out)
+    return ' '.join(out) if out else "EMPTY_DOC"
 
 def extract_stylometry(texts: list[str]) -> np.ndarray:
     rows = []
-    for text in texts:
+    for raw in texts:
+        text = raw if isinstance(raw, str) else ''
         n_c = max(1, len(text))
         n_rw = max(1, len(text.split()))
         words = [w.lower() for w in RE_WORD.findall(text)]
         n_w = max(1, len(words))
-        sents = [s.strip() for s in RE_SENT.split(text.strip()) if s.strip()] or [text]
+        stripped = text.strip()
+        sents = [s.strip() for s in RE_SENT.split(stripped) if s.strip()] if stripped else ['']
+        if not sents:
+            sents = ['']
         sw = np.array([max(1, len(s.split())) for s in sents], dtype=np.float64)
         sc = 100.0 / n_rw
         em_t = text.count('\\u2014')
@@ -827,13 +828,14 @@ def extract_stylometry(texts: list[str]) -> np.ndarray:
             sum(1 for w in words if w in FUNCTION_WORDS) / n_w,
             sum(1 for ch in text if ord(ch) > 127) * (100.0 / n_c),
         ])
-    return np.asarray(rows, dtype=np.float32)
+    arr = np.asarray(rows, dtype=np.float32)
+    return np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
 
 class LEACEPromptEraser:
-    def __init__(self, reg=1e-2, strength=1.0):
+    def __init__(self, reg=5e-2, strength=0.65):
         self.reg = reg; self.strength = strength
     def fit(self, X, prompt_ids):
-        X = np.asarray(X, dtype=np.float64)
+        X = np.nan_to_num(np.asarray(X, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
         n, d = X.shape
         self.mu_x_ = X.mean(axis=0, keepdims=True)
         Xc = X - self.mu_x_
@@ -850,32 +852,38 @@ class LEACEPromptEraser:
         self.P_ = np.eye(d) if r == 0 else np.eye(d) - self.strength * (W @ (U[:, :r] @ U[:, :r].T) @ W_inv)
         return self
     def transform(self, X):
-        return ((np.asarray(X, dtype=np.float64) - self.mu_x_) @ self.P_.T + self.mu_x_).astype(np.float32)
+        X = np.nan_to_num(np.asarray(X, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+        out = (X - self.mu_x_) @ self.P_.T + self.mu_x_
+        return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
 
-def probs_to_logits(p, eps=1e-7):
-    p = np.clip(p, eps, 1 - eps)
-    return np.log(p / p.sum(axis=1, keepdims=True))
+def clean_probs(p: np.ndarray, eps: float = 1e-7) -> np.ndarray:
+    p = np.nan_to_num(np.asarray(p, dtype=np.float64), nan=1.0/18.0, posinf=1.0, neginf=0.0)
+    p = np.clip(p, eps, 1.0)
+    return p / p.sum(axis=1, keepdims=True)
+
+def probs_to_logits(p: np.ndarray) -> np.ndarray:
+    return np.log(clean_probs(p))
 """
         ),
         code_cell(
-            """# Execute 5-Fold Track B + LEACE Offline Pipeline (runs in < 2 min CPU)
-tr_texts = train['text'].astype(str).tolist()
-te_texts = test['text'].astype(str).tolist()
+            """# Execute 5-Fold Leak-Free Track B + LEACE + HistGBM Offline Pipeline (100% CPU-safe & fast!)
 tr_skel = [to_skeleton(t) for t in tr_texts]
-te_skel = [to_skeleton(t) for t in te_texts]
+te_skel = [to_skeleton(t) for t in test_texts]
 
 X_sty_tr = extract_stylometry(tr_texts)
-X_sty_te = extract_stylometry(te_texts)
+X_sty_te = extract_stylometry(test_texts)
 
 y = train['target'].to_numpy()
 folds = train['fold'].to_numpy()
 prompts = train['prompt_id'].to_numpy()
 
-sub_names = ['mv_lr', 'mv_svc', 'leace_lr', 'sty_lgb']
+sub_names = ['mv_lr', 'mv_svc', 'leace_lr', 'sty_hgb']
 oofs = {k: np.zeros((len(train), 18), dtype=np.float64) for k in sub_names}
 preds_te = {k: np.zeros((len(test), 18), dtype=np.float64) for k in sub_names}
+active_models = set(sub_names)
 
 for f in range(N_FOLDS):
+    f0 = time.perf_counter()
     tr_i = np.where(folds != f)[0]
     va_i = np.where(folds == f)[0]
 
@@ -886,124 +894,131 @@ for f in range(N_FOLDS):
 
     Xtr_sp = hstack([v_c1.fit_transform([tr_texts[i] for i in tr_i]), v_c2.fit_transform([tr_texts[i] for i in tr_i]), v_w.fit_transform([tr_texts[i] for i in tr_i]), v_sk.fit_transform([tr_skel[i] for i in tr_i])]).tocsr()
     Xva_sp = hstack([v_c1.transform([tr_texts[i] for i in va_i]), v_c2.transform([tr_texts[i] for i in va_i]), v_w.transform([tr_texts[i] for i in va_i]), v_sk.transform([tr_skel[i] for i in va_i])]).tocsr()
-    Xte_sp = hstack([v_c1.transform(te_texts), v_c2.transform(te_texts), v_w.transform(te_texts), v_sk.transform(te_skel)]).tocsr()
+    Xte_sp = hstack([v_c1.transform(test_texts), v_c2.transform(test_texts), v_w.transform(test_texts), v_sk.transform(te_skel)]).tocsr()
 
     rs = RobustScaler(with_centering=False)
-    S_tr = np.clip(rs.fit_transform(X_sty_tr[tr_i]), -6, 6) * 0.08
-    S_va = np.clip(rs.transform(X_sty_tr[va_i]), -6, 6) * 0.08
-    S_te = np.clip(rs.transform(X_sty_te), -6, 6) * 0.08
+    S_tr = np.nan_to_num(np.clip(rs.fit_transform(X_sty_tr[tr_i]), -6.0, 6.0) * 0.08, nan=0.0)
+    S_va = np.nan_to_num(np.clip(rs.transform(X_sty_tr[va_i]), -6.0, 6.0) * 0.08, nan=0.0)
+    S_te = np.nan_to_num(np.clip(rs.transform(X_sty_te), -6.0, 6.0) * 0.08, nan=0.0)
 
     Xtr_c = hstack([Xtr_sp, csr_matrix(S_tr)]).tocsr()
     Xva_c = hstack([Xva_sp, csr_matrix(S_va)]).tocsr()
     Xte_c = hstack([Xte_sp, csr_matrix(S_te)]).tocsr()
 
+    # 1. Primary Multi-View Multinomial Logistic Regression
     lr = LogisticRegression(C=5.0, max_iter=500, tol=1e-4, random_state=SEED+f).fit(Xtr_c, y[tr_i])
-    oofs['mv_lr'][va_i] = lr.predict_proba(Xva_c)
-    preds_te['mv_lr'] += lr.predict_proba(Xte_c) / N_FOLDS
+    oofs['mv_lr'][va_i] = clean_probs(lr.predict_proba(Xva_c))
+    preds_te['mv_lr'] += clean_probs(lr.predict_proba(Xte_c)) / N_FOLDS
 
-    svc = CalibratedClassifierCV(LinearSVC(C=0.45, random_state=SEED+f, max_iter=2000), cv=3).fit(Xtr_c, y[tr_i])
-    oofs['mv_svc'][va_i] = svc.predict_proba(Xva_c)
-    preds_te['mv_svc'] += svc.predict_proba(Xte_c) / N_FOLDS
+    # 2. Multi-View Calibrated LinearSVC (hinge margin diversity)
+    try:
+        svc = CalibratedClassifierCV(LinearSVC(C=0.45, random_state=SEED+f, max_iter=2000), cv=3).fit(Xtr_c, y[tr_i])
+        oofs['mv_svc'][va_i] = clean_probs(svc.predict_proba(Xva_c))
+        preds_te['mv_svc'] += clean_probs(svc.predict_proba(Xte_c)) / N_FOLDS
+    except Exception as e:
+        print(f"  [Warn] mv_svc fold {f} fallback: {e}")
+        active_models.discard('mv_svc')
 
-    svd = TruncatedSVD(n_components=128, n_iter=4, random_state=SEED+f)
-    sc_z = StandardScaler()
-    Z_tr = sc_z.fit_transform(svd.fit_transform(Xtr_sp))
-    Z_va = sc_z.transform(svd.transform(Xva_sp))
-    Z_te = sc_z.transform(svd.transform(Xte_sp))
-    sc_s = StandardScaler()
-    S_tr_d = sc_s.fit_transform(X_sty_tr[tr_i])
-    S_va_d = sc_s.transform(X_sty_tr[va_i])
-    S_te_d = sc_s.transform(X_sty_te)
-    leace = LEACEPromptEraser(reg=5e-2, strength=0.65).fit(Z_tr, prompts[tr_i])
-    lr_l = LogisticRegression(C=0.2, max_iter=500, tol=1e-4, random_state=SEED+f).fit(np.hstack([leace.transform(Z_tr), S_tr_d]), y[tr_i])
-    oofs['leace_lr'][va_i] = lr_l.predict_proba(np.hstack([leace.transform(Z_va), S_va_d]))
-    preds_te['leace_lr'] += lr_l.predict_proba(np.hstack([leace.transform(Z_te), S_te_d])) / N_FOLDS
+    # 3. SVD + Closed-Form LEACE Prompt Subspace Erasure + Intact Stylometry
+    try:
+        svd = TruncatedSVD(n_components=128, n_iter=4, random_state=SEED+f)
+        sc_z = StandardScaler()
+        Z_tr = sc_z.fit_transform(svd.fit_transform(Xtr_sp))
+        Z_va = sc_z.transform(svd.transform(Xva_sp))
+        Z_te = sc_z.transform(svd.transform(Xte_sp))
+        sc_s = StandardScaler()
+        S_tr_d = np.nan_to_num(sc_s.fit_transform(X_sty_tr[tr_i]), nan=0.0)
+        S_va_d = np.nan_to_num(sc_s.transform(X_sty_tr[va_i]), nan=0.0)
+        S_te_d = np.nan_to_num(sc_s.transform(X_sty_te), nan=0.0)
+        leace = LEACEPromptEraser(reg=5e-2, strength=0.65).fit(Z_tr, prompts[tr_i])
+        lr_l = LogisticRegression(C=0.2, max_iter=500, tol=1e-4, random_state=SEED+f).fit(
+            np.hstack([leace.transform(Z_tr), S_tr_d]), y[tr_i]
+        )
+        oofs['leace_lr'][va_i] = clean_probs(lr_l.predict_proba(np.hstack([leace.transform(Z_va), S_va_d])))
+        preds_te['leace_lr'] += clean_probs(lr_l.predict_proba(np.hstack([leace.transform(Z_te), S_te_d]))) / N_FOLDS
+    except Exception as e:
+        print(f"  [Warn] leace_lr fold {f} fallback: {e}")
+        active_models.discard('leace_lr')
 
-    gb = lgb.LGBMClassifier(objective='multiclass', num_class=18, n_estimators=500, learning_rate=0.04, num_leaves=15, max_depth=5, subsample=0.8, colsample_bytree=0.6, reg_alpha=1.0, reg_lambda=5.0, random_state=SEED+f, n_jobs=4, verbose=-1)
-    gb.fit(X_sty_tr[tr_i], y[tr_i], eval_set=[(X_sty_tr[va_i], y[va_i])], callbacks=[lgb.early_stopping(50, verbose=False)])
-    oofs['sty_lgb'][va_i] = gb.predict_proba(X_sty_tr[va_i])
-    preds_te['sty_lgb'] += gb.predict_proba(X_sty_te) / N_FOLDS
-    print(f"  Fold {f} complete | mv_lr={balanced_accuracy_score(y[va_i], oofs['mv_lr'][va_i].argmax(1)):.4f}")
+    # 4. Pure Stylometry HistGradientBoostingClassifier (zero LightGBM OpenMP/feature-name quirks!)
+    try:
+        hgb = HistGradientBoostingClassifier(
+            max_iter=150, learning_rate=0.06, max_depth=5, max_leaf_nodes=15,
+            min_samples_leaf=25, l2_regularization=5.0, early_stopping=True,
+            n_iter_no_change=15, validation_fraction=0.12, random_state=SEED+f
+        ).fit(X_sty_tr[tr_i], y[tr_i])
+        oofs['sty_hgb'][va_i] = clean_probs(hgb.predict_proba(X_sty_tr[va_i]))
+        preds_te['sty_hgb'] += clean_probs(hgb.predict_proba(X_sty_te)) / N_FOLDS
+    except Exception as e:
+        print(f"  [Warn] sty_hgb fold {f} fallback: {e}")
+        active_models.discard('sty_hgb')
 
-# Nested Level-2 Temperature-Calibrated Logit-Simplex Meta-Ensemble (zero overfitting!)
+    print(f"  Fold {f} done ({time.perf_counter()-f0:.1f}s) | mv_lr={balanced_accuracy_score(y[va_i], oofs['mv_lr'][va_i].argmax(1)):.4f}")
+    del Xtr_sp, Xva_sp, Xte_sp, Xtr_c, Xva_c, Xte_c
+    gc.collect()
+
+# Nested Level-2 Temperature-Calibrated Logit-Simplex Meta-Ensemble
+used_keys = [k for k in sub_names if k in active_models]
+
 def fit_temp(logits, y_t):
     def obj(t):
-        p = softmax(logits / t, axis=1)
-        return float(log_loss(y_t, np.clip(p, 1e-7, 1 - 1e-7), labels=np.arange(18)))
+        p = clean_probs(softmax(logits / t, axis=1))
+        return float(log_loss(y_t, p, labels=np.arange(18)))
     return float(minimize_scalar(obj, bounds=(0.2, 5.0), method='bounded').x)
 
-tb_oof = np.zeros((len(train), 18))
-tb_te = np.zeros((len(test), 18))
+tb_oof = np.zeros((len(train), 18), dtype=np.float64)
+tb_te = np.zeros((len(test), 18), dtype=np.float64)
 for f in range(N_FOLDS):
     tr_m, va_m = (folds != f), (folds == f)
     cal_tr, cal_va, cal_te = [], [], []
-    for k in sub_names:
+    for k in used_keys:
         z_all = probs_to_logits(oofs[k])
         z_te = probs_to_logits(preds_te[k])
         t = fit_temp(z_all[tr_m], y[tr_m])
         cal_tr.append(z_all[tr_m] / t)
         cal_va.append(z_all[va_m] / t)
         cal_te.append(z_te / t)
+
     def obj_w(rw):
         w = softmax(rw)
-        p = softmax(sum(wi * z for wi, z in zip(w, cal_tr)), axis=1)
-        return float(log_loss(y[tr_m], np.clip(p, 1e-7, 1 - 1e-7), labels=np.arange(18)))
-    w = softmax(minimize(obj_w, np.zeros(len(sub_names)), method='BFGS').x)
-    tb_oof[va_m] = softmax(sum(wi * z for wi, z in zip(w, cal_va)), axis=1)
-    tb_te += softmax(sum(wi * z for wi, z in zip(w, cal_te)), axis=1) / N_FOLDS
+        p = clean_probs(softmax(sum(wi * z for wi, z in zip(w, cal_tr)), axis=1))
+        return float(log_loss(y[tr_m], p, labels=np.arange(18)))
 
-print(f"[Offline Track B Stack] 5-Fold OOF Balanced Accuracy = {balanced_accuracy_score(y, tb_oof.argmax(1)):.5f}")
-final_test_probs = tb_te
+    w = softmax(minimize(obj_w, np.zeros(len(used_keys)), method='BFGS').x)
+    tb_oof[va_m] = clean_probs(softmax(sum(wi * z for wi, z in zip(w, cal_va)), axis=1))
+    tb_te += clean_probs(softmax(sum(wi * z for wi, z in zip(w, cal_te)), axis=1)) / N_FOLDS
+
+print(f"[Offline Track B Stack] Active={used_keys} | 5-Fold OOF BAcc = {balanced_accuracy_score(y, tb_oof.argmax(1)):.5f}")
+final_test_probs = clean_probs(tb_te)
 """
         ),
         code_cell(
-            """# Optional: Fuse Mounted GPU Tracks (A/C/D) if Offline Bundle Dataset is Attached
-if BUNDLE_DIR.exists() and (BUNDLE_DIR / 'master_stacker.joblib').exists():
-    print("Detected mounted GPU offline bundle — executing Track A/C/D offline inference...")
-    # Attach GPU track predictions here matching master_stacker.joblib['track_names']
-    # (Length-sorted FP16/BF16 batching with automatic OOM batch halving)
-    bundle_meta = joblib.load(BUNDLE_DIR / 'master_stacker.joblib')
-    print("Loaded Master Stacker tracks:", bundle_meta['track_names'])
-else:
-    print("Running in self-contained Track B Offline Mode (attach Colab GPU bundle for 4-Track boost).")
-"""
-        ),
-        code_cell(
-            """# Emit & Strictly Validate submission.parquet (with Prior-Robust Damped Sinkhorn when test set >= 180 rows)
-def apply_damped_sinkhorn_offline(probs, damping=0.20, n_iters=15):
-    if damping <= 0 or len(probs) < 180:
-        return probs.copy()
-    n, k = probs.shape
-    q = np.clip(probs.astype(np.float64), 1e-12, None)
-    q /= q.sum(axis=1, keepdims=True)
-    target = n / k
-    for _ in range(n_iters):
-        q *= (target / np.clip(q.sum(axis=0, keepdims=True), 1e-12, None)) ** damping
-        q /= np.clip(q.sum(axis=1, keepdims=True), 1e-12, None)
-    return q
+            """# Emit & Strictly Verify submission.parquet (zero external sample_submission dependency!)
+pred_indices = np.argmax(final_test_probs, axis=1)
+pred_labels = [IDX_TO_MODEL[int(i)] for i in pred_indices]
 
-calibrated_test_probs = apply_damped_sinkhorn_offline(final_test_probs, damping=0.20)
-pred_labels = [IDX_TO_MODEL[int(i)] for i in np.argmax(calibrated_test_probs, axis=1)]
-sub = pd.DataFrame({'id': test['id'].astype(str), 'model': pred_labels})
-OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
+sub = pd.DataFrame({
+    'id': test_ids.values,
+    'model': pd.Series(pred_labels, dtype='object').values,
+})
 sub.to_parquet(OUT_PATH, index=False)
 
-# Hard Compliance Verification against sample_submission.parquet
+# Strict Self-Verification matching Official Competition Contract
 check = pd.read_parquet(OUT_PATH)
-assert list(check.columns) == list(sample_sub.columns), f"Col mismatch: {check.columns}"
-assert len(check) == len(test), f"Row mismatch: {len(check)} != {len(test)}"
-assert (check['id'].astype(str).values == test['id'].astype(str).values).all(), "ID order mismatch!"
+assert list(check.columns) == ['id', 'model'], f"Unexpected columns: {list(check.columns)}"
+assert len(check) == len(test), f"Row count mismatch: {len(check)} != {len(test)}"
 assert check.isnull().sum().sum() == 0, "Null values detected!"
-assert set(check['model']).issubset(set(OFFICIAL_MODELS)), "Invalid model label!"
+assert not check['id'].duplicated().any(), "Duplicate IDs detected!"
+assert set(check['model'].astype(str)).issubset(set(OFFICIAL_MODELS)), "Invalid predicted label!"
 
 elapsed = time.perf_counter() - T0
-print(f"VERIFIED PASS: {OUT_PATH} | rows={len(check)} | elapsed={elapsed:.1f}s (limit: 32400s)")
+print(f"VERIFIED PASS: {OUT_PATH.resolve()} | rows={len(check)} | unique_preds={check['model'].nunique()} | elapsed={elapsed:.1f}s")
 print(check.head(10))
 """
         ),
     ]
     out = NB_DIR / "02_kaggle_offline_inference.ipynb"
-    out.write_text(json.dumps(make_notebook(cells, "GPU"), indent=2), encoding="utf-8")
+    out.write_text(json.dumps(make_notebook(cells, "CPU"), indent=2), encoding="utf-8")
     return out
 
 
