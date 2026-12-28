@@ -689,13 +689,14 @@ os.environ['TOKENIZERS_PARALLELISM'] = 'false'
 
 import numpy as np
 import pandas as pd
+from scipy.optimize import minimize, minimize_scalar
 from scipy.sparse import csr_matrix, hstack
 from scipy.special import softmax
 from sklearn.calibration import CalibratedClassifierCV
 from sklearn.decomposition import TruncatedSVD
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import balanced_accuracy_score
+from sklearn.metrics import balanced_accuracy_score, log_loss
 from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.preprocessing import OneHotEncoder, RobustScaler, StandardScaler
 from sklearn.svm import LinearSVC
@@ -706,11 +707,29 @@ T0 = time.perf_counter()
 SEED = 42
 N_FOLDS = 5
 
-# Auto-detect Kaggle vs local environment
-COMP_DIR = Path('/kaggle/input/name-that-llm') if Path('/kaggle/input/name-that-llm').exists() else Path('../data')
-BUNDLE_DIR = Path('/kaggle/input/name-that-llm-offline-bundle')
+# Auto-detect Kaggle competition input directory (supports both /kaggle/input/competitions/<slug> and /kaggle/input/<slug>)
+def find_comp_dir() -> Path:
+    candidates = [
+        Path('/kaggle/input/competitions/name-that-llm'),
+        Path('/kaggle/input/name-that-llm'),
+        Path('../data'),
+        Path('data'),
+    ]
+    for p in candidates:
+        if (p / 'train.csv').exists():
+            return p
+    if Path('/kaggle/input').exists():
+        hits = list(Path('/kaggle/input').rglob('train.csv'))
+        if hits:
+            return hits[0].parent
+    raise FileNotFoundError("Could not locate train.csv under /kaggle/input or local data/")
+
+COMP_DIR = find_comp_dir()
+bundle_hits = list(Path('/kaggle/input').rglob('master_stacker.joblib')) if Path('/kaggle/input').exists() else []
+BUNDLE_DIR = bundle_hits[0].parent if bundle_hits else Path('/kaggle/input/name-that-llm-offline-bundle')
 OUT_PATH = Path('/kaggle/working/submission.parquet') if Path('/kaggle/working').exists() else Path('../artifacts/submission_offline_dryrun.parquet')
 
+print(f"Resolved COMP_DIR={COMP_DIR}")
 train = pd.read_csv(COMP_DIR / 'train.csv')
 test = pd.read_csv(COMP_DIR / 'test.csv')
 sample_sub = pd.read_parquet(COMP_DIR / 'sample_submission.parquet')
@@ -878,40 +897,60 @@ for f in range(N_FOLDS):
     Xva_c = hstack([Xva_sp, csr_matrix(S_va)]).tocsr()
     Xte_c = hstack([Xte_sp, csr_matrix(S_te)]).tocsr()
 
-    lr = LogisticRegression(C=4.0, max_iter=1200, random_state=SEED+f).fit(Xtr_c, y[tr_i])
+    lr = LogisticRegression(C=5.0, max_iter=500, tol=1e-4, random_state=SEED+f).fit(Xtr_c, y[tr_i])
     oofs['mv_lr'][va_i] = lr.predict_proba(Xva_c)
     preds_te['mv_lr'] += lr.predict_proba(Xte_c) / N_FOLDS
 
-    svc = CalibratedClassifierCV(LinearSVC(C=0.45, random_state=SEED+f, max_iter=3000), cv=3).fit(Xtr_c, y[tr_i])
+    svc = CalibratedClassifierCV(LinearSVC(C=0.45, random_state=SEED+f, max_iter=2000), cv=3).fit(Xtr_c, y[tr_i])
     oofs['mv_svc'][va_i] = svc.predict_proba(Xva_c)
     preds_te['mv_svc'] += svc.predict_proba(Xte_c) / N_FOLDS
 
-    svd = TruncatedSVD(n_components=256, random_state=SEED+f)
-    sc = StandardScaler()
-    D_tr = sc.fit_transform(np.hstack([svd.fit_transform(Xtr_sp), X_sty_tr[tr_i]]))
-    D_va = sc.transform(np.hstack([svd.transform(Xva_sp), X_sty_tr[va_i]]))
-    D_te = sc.transform(np.hstack([svd.transform(Xte_sp), X_sty_te]))
-    leace = LEACEPromptEraser(reg=1e-2).fit(D_tr, prompts[tr_i])
-    lr_l = LogisticRegression(C=0.25, max_iter=1000, random_state=SEED+f).fit(leace.transform(D_tr), y[tr_i])
-    oofs['leace_lr'][va_i] = lr_l.predict_proba(leace.transform(D_va))
-    preds_te['leace_lr'] += lr_l.predict_proba(leace.transform(D_te)) / N_FOLDS
+    svd = TruncatedSVD(n_components=128, n_iter=4, random_state=SEED+f)
+    sc_z = StandardScaler()
+    Z_tr = sc_z.fit_transform(svd.fit_transform(Xtr_sp))
+    Z_va = sc_z.transform(svd.transform(Xva_sp))
+    Z_te = sc_z.transform(svd.transform(Xte_sp))
+    sc_s = StandardScaler()
+    S_tr_d = sc_s.fit_transform(X_sty_tr[tr_i])
+    S_va_d = sc_s.transform(X_sty_tr[va_i])
+    S_te_d = sc_s.transform(X_sty_te)
+    leace = LEACEPromptEraser(reg=5e-2, strength=0.65).fit(Z_tr, prompts[tr_i])
+    lr_l = LogisticRegression(C=0.2, max_iter=500, tol=1e-4, random_state=SEED+f).fit(np.hstack([leace.transform(Z_tr), S_tr_d]), y[tr_i])
+    oofs['leace_lr'][va_i] = lr_l.predict_proba(np.hstack([leace.transform(Z_va), S_va_d]))
+    preds_te['leace_lr'] += lr_l.predict_proba(np.hstack([leace.transform(Z_te), S_te_d])) / N_FOLDS
 
-    gb = lgb.LGBMClassifier(objective='multiclass', num_class=18, n_estimators=600, learning_rate=0.03, num_leaves=15, max_depth=5, subsample=0.8, colsample_bytree=0.6, reg_alpha=1.0, reg_lambda=5.0, random_state=SEED+f, verbose=-1)
+    gb = lgb.LGBMClassifier(objective='multiclass', num_class=18, n_estimators=500, learning_rate=0.04, num_leaves=15, max_depth=5, subsample=0.8, colsample_bytree=0.6, reg_alpha=1.0, reg_lambda=5.0, random_state=SEED+f, n_jobs=4, verbose=-1)
     gb.fit(X_sty_tr[tr_i], y[tr_i], eval_set=[(X_sty_tr[va_i], y[va_i])], callbacks=[lgb.early_stopping(50, verbose=False)])
     oofs['sty_lgb'][va_i] = gb.predict_proba(X_sty_tr[va_i])
     preds_te['sty_lgb'] += gb.predict_proba(X_sty_te) / N_FOLDS
+    print(f"  Fold {f} complete | mv_lr={balanced_accuracy_score(y[va_i], oofs['mv_lr'][va_i].argmax(1)):.4f}")
 
-# Nested Level-2 Track B Stacker
-X_m_oof = np.hstack([probs_to_logits(oofs[k]) for k in sub_names])
-X_m_te = np.hstack([probs_to_logits(preds_te[k]) for k in sub_names])
+# Nested Level-2 Temperature-Calibrated Logit-Simplex Meta-Ensemble (zero overfitting!)
+def fit_temp(logits, y_t):
+    def obj(t):
+        p = softmax(logits / t, axis=1)
+        return float(log_loss(y_t, np.clip(p, 1e-7, 1 - 1e-7), labels=np.arange(18)))
+    return float(minimize_scalar(obj, bounds=(0.2, 5.0), method='bounded').x)
+
 tb_oof = np.zeros((len(train), 18))
 tb_te = np.zeros((len(test), 18))
 for f in range(N_FOLDS):
     tr_m, va_m = (folds != f), (folds == f)
-    scm = StandardScaler()
-    clf = LogisticRegression(C=0.05, max_iter=1200, random_state=SEED+f).fit(scm.fit_transform(X_m_oof[tr_m]), y[tr_m])
-    tb_oof[va_m] = clf.predict_proba(scm.transform(X_m_oof[va_m]))
-    tb_te += clf.predict_proba(scm.transform(X_m_te)) / N_FOLDS
+    cal_tr, cal_va, cal_te = [], [], []
+    for k in sub_names:
+        z_all = probs_to_logits(oofs[k])
+        z_te = probs_to_logits(preds_te[k])
+        t = fit_temp(z_all[tr_m], y[tr_m])
+        cal_tr.append(z_all[tr_m] / t)
+        cal_va.append(z_all[va_m] / t)
+        cal_te.append(z_te / t)
+    def obj_w(rw):
+        w = softmax(rw)
+        p = softmax(sum(wi * z for wi, z in zip(w, cal_tr)), axis=1)
+        return float(log_loss(y[tr_m], np.clip(p, 1e-7, 1 - 1e-7), labels=np.arange(18)))
+    w = softmax(minimize(obj_w, np.zeros(len(sub_names)), method='BFGS').x)
+    tb_oof[va_m] = softmax(sum(wi * z for wi, z in zip(w, cal_va)), axis=1)
+    tb_te += softmax(sum(wi * z for wi, z in zip(w, cal_te)), axis=1) / N_FOLDS
 
 print(f"[Offline Track B Stack] 5-Fold OOF Balanced Accuracy = {balanced_accuracy_score(y, tb_oof.argmax(1)):.5f}")
 final_test_probs = tb_te
