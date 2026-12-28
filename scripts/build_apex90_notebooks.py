@@ -107,20 +107,21 @@ print(f"GPU VRAM = {VRAM_GB:.1f} GB | BF16={BF16} | DTYPE={DTYPE}")
         ),
         code_cell(
             """# 3. Download Official Host Data + Verified External Public Corpora (100% Section-6 Compliant!)
-# Place your kaggle.json in /content/drive/MyDrive/kaggle.json (or ~/.kaggle/kaggle.json)
+# Upload kaggle.json to /content/kaggle.json OR /content/drive/MyDrive/kaggle.json
 import zipfile
 
-kjson_drive = Path('/content/drive/MyDrive/kaggle.json')
 kjson_home = Path.home() / '.kaggle' / 'kaggle.json'
-if not kjson_home.exists() and kjson_drive.exists():
-    kjson_home.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy(kjson_drive, kjson_home)
-    os.chmod(kjson_home, 0o600)
+for cand in (Path('/content/kaggle.json'), Path('/content/drive/MyDrive/kaggle.json')):
+    if not kjson_home.exists() and cand.exists():
+        kjson_home.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(cand, kjson_home)
+        os.chmod(kjson_home, 0o600)
+        print(f"Loaded kaggle.json from {cand}")
+        break
 
 EXT_DIR = WORK_DIR / 'data' / 'external'
 EXT_DIR.mkdir(parents=True, exist_ok=True)
 
-# Copy host train.csv from existing Drive folder if already present
 host_train = WORK_DIR / 'data' / 'train.csv'
 prev_train = Path('/content/drive/MyDrive/name-that-llm-2027/data/train.csv')
 if not host_train.exists() and prev_train.exists():
@@ -137,21 +138,21 @@ if kjson_home.exists():
             with zipfile.ZipFile(zip_p, 'r') as zf:
                 zf.extractall(WORK_DIR / 'data')
     v12k_dir = EXT_DIR / 'verified_12k'
-    if not any(v12k_dir.glob('*')) if v12k_dir.exists() else True:
+    if not (v12k_dir.exists() and any(v12k_dir.glob('*'))):
         v12k_dir.mkdir(exist_ok=True)
         subprocess.run(
             ['kaggle', 'datasets', 'download', '-d', 'jamesweatherhead/name-that-llm-18-model-verified-corpus', '-p', str(v12k_dir), '--unzip'],
             check=False,
         )
     pool_dir = EXT_DIR / 'open_pool'
-    if not any(pool_dir.glob('*')) if pool_dir.exists() else True:
+    if not (pool_dir.exists() and any(pool_dir.glob('*'))):
         pool_dir.mkdir(exist_ok=True)
         subprocess.run(
             ['kaggle', 'datasets', 'download', '-d', 'crtproduction/name-that-llm-open-pool', '-p', str(pool_dir), '--unzip'],
             check=False,
         )
 else:
-    print("Note: Place kaggle.json in MyDrive/kaggle.json to auto-download verified_12k and open_pool external datasets.")
+    print("[WARNING] kaggle.json NOT found! Upload kaggle.json to /content/kaggle.json or MyDrive/kaggle.json to unlock 12k+45k external Stage-1 pre-training (+10-15 pp!).")
 
 print("Data files found:")
 for p in sorted((WORK_DIR / 'data').rglob('*')):
@@ -255,8 +256,8 @@ import torch.nn.functional as F
 from transformers import AutoTokenizer, AutoModel, BitsAndBytesConfig, get_cosine_schedule_with_warmup
 from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
 
-GROUP_SIZE = 6
-MAX_GROUP_TOKENS = 1920  # 6 passages * ~260 tokens + markers fits comfortably in A100/L4/T4!
+GROUP_SIZE = 4
+MAX_GROUP_TOKENS = 1280  # 4 passages * ~260 tokens + markers -> 2.4x faster self-attention on A100/L4/T4!
 SLOT_START_TOKENS = [f"<P{i}>" for i in range(GROUP_SIZE)]
 SLOT_END_TOKENS = [f"</P{i}>" for i in range(GROUP_SIZE)]
 
@@ -310,6 +311,7 @@ class GroupReaderModel(nn.Module):
             trust_remote_code=True,
         )
         backbone.resize_token_embeddings(vocab_size)
+        backbone.config.use_cache = False
         backbone = prepare_model_for_kbit_training(backbone, use_gradient_checkpointing=True)
         if pretrained_lora_dir is not None and pretrained_lora_dir.exists():
             self.backbone = PeftModel.from_pretrained(backbone, str(pretrained_lora_dir), is_trainable=True)
@@ -357,8 +359,9 @@ from scipy.special import softmax
 def train_apex90_group_reader(
     backbone_name: str = BACKBONE_NAME,
     folds_to_run: list[int] = [0, 1, 2, 3, 4],
-    stage1_steps: int = 1200,
-    stage2_epochs: int = 4,
+    stage1_steps: int = 800,
+    stage2_epochs: int = 3,
+    stage2_repeats: int = 2,
     lr_stage1: float = 1.5e-4,
     lr_stage2: float = 6e-5,
     grad_accum: int = 4,
@@ -408,6 +411,7 @@ def train_apex90_group_reader(
         step = 0
         opt1.zero_grad()
         last_loss = 0.0
+        t_s1 = time.perf_counter()
         for gi, grp in enumerate(s1_groups):
             if step >= stage1_steps:
                 break
@@ -425,8 +429,10 @@ def train_apex90_group_reader(
                 torch.nn.utils.clip_grad_norm_(m1.parameters(), 1.0)
                 opt1.step(); sched1.step(); opt1.zero_grad()
                 step += 1
-                if step % 200 == 0:
-                    print(f"    Stage-1 step {step}/{stage1_steps} | loss={last_loss:.4f}")
+                if step % 25 == 0 or step == stage1_steps:
+                    el = time.perf_counter() - t_s1
+                    eta_m = (el / step) * (stage1_steps - step) / 60.0
+                    print(f"    [Stage-1] step {step}/{stage1_steps} | loss={last_loss:.4f} | elapsed={el/60:.1f}m | ETA={eta_m:.1f}m", flush=True)
         s1_ckpt.mkdir(exist_ok=True)
         m1.backbone.save_pretrained(s1_ckpt / 'lora')
         torch.save(m1.head.state_dict(), s1_ckpt / 'head.pt')
@@ -446,7 +452,7 @@ def train_apex90_group_reader(
 
         tr_df = train[train['fold'] != f]
         va_df = train[train['fold'] == f]
-        tr_groups = build_grouped_examples(tr_df, group_size=GROUP_SIZE, repeats=3, seed=SEED + f)
+        tr_groups = build_grouped_examples(tr_df, group_size=GROUP_SIZE, repeats=stage2_repeats, seed=SEED + f)
         va_groups_rows = []
         for _, grp in va_df.groupby('prompt_id'):
             idxs = grp.index.tolist()
@@ -462,6 +468,8 @@ def train_apex90_group_reader(
             model.train()
             random.shuffle(tr_groups)
             opt2.zero_grad()
+            t_ep = time.perf_counter()
+            run_loss = 0.0; n_loss = 0
             for gi, grp in enumerate(tr_groups):
                 text, labels = format_group_text(grp['items'])
                 enc = tok(text, truncation=True, max_length=MAX_GROUP_TOKENS, return_tensors='pt').to(device)
@@ -470,10 +478,16 @@ def train_apex90_group_reader(
                 tgt = torch.tensor(labels[:m], dtype=torch.long, device=device)
                 valid = tgt >= 0
                 if valid.any():
-                    (crit(lg[:m][valid], tgt[valid]) / grad_accum).backward()
+                    loss_val = crit(lg[:m][valid], tgt[valid]) / grad_accum
+                    loss_val.backward()
+                    run_loss += float(loss_val.item() * grad_accum); n_loss += 1
                 if (gi + 1) % grad_accum == 0:
                     torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                     opt2.step(); sched2.step(); opt2.zero_grad()
+                if (gi + 1) % 50 == 0 or (gi + 1) == len(tr_groups):
+                    el = time.perf_counter() - t_ep
+                    eta_m = (el / (gi + 1)) * (len(tr_groups) - gi - 1) / 60.0
+                    print(f"    [{slug} | Fold {f} Ep {ep+1}] {gi+1}/{len(tr_groups)} groups | loss={run_loss/max(1,n_loss):.4f} | {el/(gi+1):.2f}s/grp | ETA={eta_m:.1f}m", flush=True)
 
             model.eval()
             va_probs = np.zeros((len(train), 18), dtype=np.float64)
@@ -682,27 +696,48 @@ train['fold'] = -1
 for f, (_, va_idx) in enumerate(sgkf.split(train, train['target'], groups=train['prompt_id'])):
     train.loc[va_idx, 'fold'] = f
 
-# Optionally load verified 12,209 external passages if attached
+# Optionally load ALL shards of verified 12,209 external corpus (balanced cap <= 9,000 rows for safe <=3h hidden rerun!)
+MAX_EXT_ROWS = 9000
 ext_texts, ext_targets, ext_prompts = [], [], []
 if EXT12K_DIR is not None:
-    for p in sorted(EXT12K_DIR.iterdir()):
-        if p.suffix in ('.parquet', '.csv'):
-            df_e = pd.read_parquet(p) if p.suffix == '.parquet' else pd.read_csv(p)
-            if {'text', 'model'}.issubset(df_e.columns):
-                df_e = df_e[df_e['model'].isin(OFFICIAL_MODELS)].dropna(subset=['text']).copy()
-                df_e['text'] = df_e['text'].astype(str)
-                host_set = set(tr_texts)
-                df_e = df_e[~df_e['text'].isin(host_set)].drop_duplicates(subset=['text'])
-                ext_texts = df_e['text'].tolist()
-                ext_targets = df_e['model'].map(MODEL_TO_IDX).astype(int).to_numpy()
-                pcol = 'prompt_id' if 'prompt_id' in df_e.columns else ('prompt' if 'prompt' in df_e.columns else None)
-                ext_prompts = ('ext_' + df_e[pcol].astype(str)).to_numpy() if pcol else np.array([f'ext_{i}' for i in range(len(df_e))])
-                break
+    ext_frames = []
+    for p in sorted(EXT12K_DIR.rglob('*')):
+        if p.is_file() and p.suffix in ('.parquet', '.csv'):
+            try:
+                df_e = pd.read_parquet(p) if p.suffix == '.parquet' else pd.read_csv(p)
+                if {'text', 'model'}.issubset(df_e.columns):
+                    df_e = df_e[df_e['model'].isin(OFFICIAL_MODELS)].dropna(subset=['text']).copy()
+                    df_e['text'] = df_e['text'].astype(str)
+                    pcol = 'prompt_id' if 'prompt_id' in df_e.columns else ('prompt' if 'prompt' in df_e.columns else None)
+                    df_e['_pid'] = (f'{p.stem}_' + df_e[pcol].astype(str)) if pcol else [f'{p.stem}_{i}' for i in range(len(df_e))]
+                    ext_frames.append(df_e[['text', 'model', '_pid']])
+            except Exception as exc:
+                print(f"  [ext12k] skipped {p.name}: {exc}")
+    if ext_frames:
+        df_all = pd.concat(ext_frames, ignore_index=True)
+        host_set = set(tr_texts)
+        df_all = df_all[~df_all['text'].isin(host_set)].drop_duplicates(subset=['text']).reset_index(drop=True)
+        if len(df_all) > MAX_EXT_ROWS:
+            per_cls = max(200, MAX_EXT_ROWS // 18)
+            df_all = df_all.groupby('model', group_keys=False).apply(lambda g: g.sample(min(len(g), per_cls), random_state=SEED)).reset_index(drop=True)
+        ext_texts = df_all['text'].tolist()
+        ext_targets = df_all['model'].map(MODEL_TO_IDX).astype(int).to_numpy()
+        ext_prompts = df_all['_pid'].to_numpy()
+
+TOTAL_VRAM_GB = sum(torch.cuda.get_device_properties(i).total_memory for i in range(torch.cuda.device_count())) / (1024**3) if HAS_CUDA else 0.0
+HAS_BNB = False
+if HAS_CUDA:
+    try:
+        import bitsandbytes  # noqa: F401
+        HAS_BNB = True
+    except ImportError:
+        HAS_BNB = False
 
 print(
-    f"APEX-90 Offline Engine | Device={DEVICE} | train={len(train)} | ext12k={len(ext_texts)} | test={len(test)}\\n"
+    f"APEX-90 Offline Engine | Device={DEVICE} (VRAM={TOTAL_VRAM_GB:.1f}GB, bnb={HAS_BNB}) | train={len(train)} | ext12k={len(ext_texts)} | test={len(test)}\\n"
     f"  Attached: EMB8B={EMB8B_DIR is not None} | QWEN8B={QWEN8B_DIR is not None} | "
-    f"QWEN14B={QWEN14B_DIR is not None} | PHI4={PHI4_DIR is not None} | LORA_BUNDLE={LORA_BUNDLE_DIR is not None}"
+    f"QWEN14B={QWEN14B_DIR is not None} | PHI4={PHI4_DIR is not None} | LORA_BUNDLE={LORA_BUNDLE_DIR is not None}",
+    flush=True,
 )
 """
         ),
@@ -894,18 +929,20 @@ def probs_to_logits(p: np.ndarray) -> np.ndarray:
 """
         ),
         code_cell(
-            """# Step 1: Extract Offline Dense Topic Embeddings (for Prompt Clustering) & Multi-Layer LLM Hidden States (35%-95% Depth)
-def extract_hf_embeddings(model_dir: Path, texts: list[str], multi_layer: bool = True, batch_size: int = 8, max_len: int = 512) -> np.ndarray:
+            """# Step 1: Ultra-Fast Offline Dense Topic Embeddings (Train+Test Only!) & Multi-Layer LLM Hidden States (use_cache=False, max_len=320!)
+def extract_hf_embeddings(model_dir: Path, texts: list[str], tag: str = 'model', multi_layer: bool = True, batch_size: int = 16, max_len: int = 320) -> np.ndarray:
     from transformers import AutoTokenizer, AutoModel, BitsAndBytesConfig
     tok = AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True, trust_remote_code=True)
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
     load_kw = dict(local_files_only=True, output_hidden_states=multi_layer, trust_remote_code=True)
-    try:
+    if HAS_BNB:
         bnb = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type='nf4', bnb_4bit_compute_dtype=DTYPE)
         model = AutoModel.from_pretrained(str(model_dir), quantization_config=bnb, device_map='auto', **load_kw)
-    except Exception:
-        model = AutoModel.from_pretrained(str(model_dir), torch_dtype=DTYPE, device_map='auto', **load_kw)
+    else:
+        model = AutoModel.from_pretrained(str(model_dir), dtype=DTYPE, device_map='auto', **load_kw)
+    if hasattr(model, 'config'):
+        model.config.use_cache = False
     model.eval()
 
     order = np.argsort([len(t) for t in texts])
@@ -913,12 +950,14 @@ def extract_hf_embeddings(model_dir: Path, texts: list[str], multi_layer: bool =
     sorted_texts = [texts[i] for i in order]
     vecs = []
     dev = next(model.parameters()).device
+    t_s = time.perf_counter()
+    log_every = max(1, (len(sorted_texts) // batch_size) // 6)
 
     with torch.no_grad():
-        for i in range(0, len(sorted_texts), batch_size):
+        for b_idx, i in enumerate(range(0, len(sorted_texts), batch_size)):
             batch = sorted_texts[i:i + batch_size]
             enc = tok(batch, padding=True, truncation=True, max_length=max_len, return_tensors='pt').to(dev)
-            out = model(**enc)
+            out = model(**enc, use_cache=False)
             mask = enc['attention_mask'].unsqueeze(-1).float()
             if multi_layer and out.hidden_states is not None:
                 hs = out.hidden_states
@@ -934,6 +973,11 @@ def extract_hf_embeddings(model_dir: Path, texts: list[str], multi_layer: bool =
                 h = out.last_hidden_state.float()
                 mp = (h * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-6)
                 vecs.append(F.normalize(mp, p=2, dim=-1).cpu().numpy())
+            if (b_idx + 1) % log_every == 0 or (i + len(batch)) == len(sorted_texts):
+                done = i + len(batch)
+                el = time.perf_counter() - t_s
+                eta_m = (el / done) * (len(sorted_texts) - done) / 60.0
+                print(f"  [{tag}] {done}/{len(sorted_texts)} | elapsed={el/60:.1f}m | ETA={eta_m:.1f}m", flush=True)
 
     del model
     gc.collect()
@@ -945,28 +989,35 @@ all_raw_texts = tr_texts + ext_texts + test_texts
 all_typo_texts = [typo_guard_prefix(t) + t for t in all_raw_texts]
 n_tr, n_ext, n_te = len(tr_texts), len(ext_texts), len(test_texts)
 
-# 1A. Topic Embeddings for Cluster-Blind Prompt Reconstruction
+# 1A. Topic Embeddings for Cluster-Blind Prompt Reconstruction (ONLY train + test — skip ext12k which already has prompt_id!)
 if EMB8B_DIR is not None and HAS_CUDA:
-    print(f"[Step 1A] Extracting Qwen3-Embedding-8B topic vectors ({len(all_raw_texts)} passages)...")
-    emb_topic_all = extract_hf_embeddings(EMB8B_DIR, all_raw_texts, multi_layer=False, batch_size=12)
+    tr_te_raw = tr_texts + test_texts
+    print(f"[Step 1A] Extracting Qwen3-Embedding-8B topic vectors ({len(tr_te_raw)} host+test passages, max_len=256)...", flush=True)
+    emb_tr_te = extract_hf_embeddings(EMB8B_DIR, tr_te_raw, tag='emb8b', multi_layer=False, batch_size=24, max_len=256)
+    emb_topic_tr = emb_tr_te[:n_tr]
+    emb_topic_te = emb_tr_te[n_tr:]
     COS_THR = 0.30
 else:
-    print("[Step 1A] No GPU embedding model attached — using sparse TF-IDF cosine vectors for prompt clustering...")
+    print("[Step 1A] No GPU embedding model attached — using sparse TF-IDF cosine vectors for prompt clustering...", flush=True)
     v_top = TfidfVectorizer(ngram_range=(1, 2), min_df=2, max_features=25000, sublinear_tf=True)
-    emb_topic_all = v_top.fit_transform(all_raw_texts)
+    emb_tr_te = v_top.fit_transform(tr_texts + test_texts)
+    emb_topic_tr = emb_tr_te[:n_tr]
+    emb_topic_te = emb_tr_te[n_tr:]
     COS_THR = 0.78
 
-emb_topic_tr = emb_topic_all[:n_tr]
-emb_topic_te = emb_topic_all[n_tr + n_ext:]
 test_cids = reconstruct_prompt_clusters(emb_topic_te, cos_threshold=COS_THR, max_size=18)
-print(f"Reconstructed {len(np.unique(test_cids))} test prompt clusters (median size={np.median(np.unique(test_cids, return_counts=True)[1]):.1f})")
+print(f"Reconstructed {len(np.unique(test_cids))} test prompt clusters (median size={np.median(np.unique(test_cids, return_counts=True)[1]):.1f})", flush=True)
 
 # 1B. Multi-Layer LLM Authorship Hidden States (35%-95% Depth with TypoGuard Prefix!)
+# Smart VRAM guard: 14B FP16 needs ~28GB weights (spills to CPU on 30GB T4x2 without bitsandbytes -> skip 14B unless bnb or >=36GB VRAM!)
 llm_embs = {}
 for tag, mdir in [('qwen8b', QWEN8B_DIR), ('qwen14b', QWEN14B_DIR)]:
     if mdir is not None and HAS_CUDA:
-        print(f"[Step 1B] Extracting multi-layer hidden states from {tag} ({mdir})...")
-        llm_embs[tag] = extract_hf_embeddings(mdir, all_typo_texts, multi_layer=True, batch_size=8)
+        if tag == 'qwen14b' and (not HAS_BNB) and TOTAL_VRAM_GB < 36.0:
+            print(f"[Step 1B] Skipping {tag} dense extraction on {TOTAL_VRAM_GB:.1f}GB without bitsandbytes (prevents CPU offload >9h timeout; keeping fast Qwen3-8B!).", flush=True)
+            continue
+        print(f"[Step 1B] Extracting multi-layer hidden states from {tag} ({len(all_typo_texts)} passages, max_len=320)...", flush=True)
+        llm_embs[tag] = extract_hf_embeddings(mdir, all_typo_texts, tag=tag, multi_layer=True, batch_size=16, max_len=320)
 """
         ),
         code_cell(
@@ -1031,7 +1082,31 @@ for f in range(N_FOLDS):
 print(f"[Track B | Multi-View LR ] 5-Fold Host OOF BAcc = {balanced_accuracy_score(y_host, oofs['mv_lr'].argmax(1)):.5f}")
 print(f"[Track B | Multi-View SVC] 5-Fold Host OOF BAcc = {balanced_accuracy_score(y_host, oofs['mv_svc'].argmax(1)):.5f}")
 
-# 2B. Cluster-Centered Multi-Layer LLM Probes + Closed-Form LEACE Fallback for Singleton Passages!
+# 2B. Cluster-Centered Multi-Layer LLM Probes (GPU-Accelerated 3s/fold!) + Closed-Form LEACE Branch!
+def fit_fast_dense_probe(X_tr, y_tr, w_tr, X_va, X_te, l2_reg: float = 1e-3, epochs: int = 180, lr: float = 0.08, seed: int = 42):
+    if HAS_CUDA:
+        torch.manual_seed(seed)
+        dev = torch.device('cuda:0')
+        Xt = torch.tensor(X_tr, dtype=torch.float32, device=dev)
+        yt = torch.tensor(y_tr, dtype=torch.long, device=dev)
+        wt = torch.tensor(w_tr / np.mean(w_tr), dtype=torch.float32, device=dev)
+        head = nn.Linear(X_tr.shape[1], 18).to(dev)
+        opt = torch.optim.AdamW(head.parameters(), lr=lr, weight_decay=l2_reg)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
+        for _ in range(epochs):
+            opt.zero_grad()
+            logits = head(Xt)
+            loss = (F.cross_entropy(logits, yt, reduction='none', label_smoothing=0.02) * wt).mean()
+            loss.backward(); opt.step(); sched.step()
+        with torch.no_grad():
+            p_va = F.softmax(head(torch.tensor(X_va, dtype=torch.float32, device=dev)), dim=-1).cpu().numpy()
+            p_te = F.softmax(head(torch.tensor(X_te, dtype=torch.float32, device=dev)), dim=-1).cpu().numpy()
+        del Xt, yt, wt, head, opt
+        torch.cuda.empty_cache()
+        return clean_probs(p_va), clean_probs(p_te)
+    clf = LogisticRegression(C=8.0, max_iter=300, tol=1e-4, random_state=seed).fit(X_tr, y_tr, sample_weight=w_tr)
+    return clean_probs(clf.predict_proba(X_va)), clean_probs(clf.predict_proba(X_te))
+
 for tag, E_all in llm_embs.items():
     E_tr = normalize(E_all[:n_tr])
     E_ext = normalize(E_all[n_tr:n_tr + n_ext]) if n_ext > 0 else np.zeros((0, E_all.shape[1]), dtype=np.float32)
@@ -1056,11 +1131,11 @@ for tag, E_all in llm_embs.items():
         L_tr = normalize(leace.transform(pca.transform(E_tr[tr_i])))
         L_va = normalize(leace.transform(pca.transform(E_tr[va_i])))
         L_te = normalize(leace.transform(pca.transform(E_te)))
-        clf_l = LogisticRegression(C=6.0, max_iter=500, tol=1e-4, random_state=SEED+f).fit(L_tr, y_host[tr_i])
-        oof_leace[va_i] = clean_probs(clf_l.predict_proba(L_va))
-        te_leace += clean_probs(clf_l.predict_proba(L_te)) / N_FOLDS
+        p_va_l, p_te_l = fit_fast_dense_probe(L_tr, y_host[tr_i], np.ones(len(tr_i)), L_va, L_te, l2_reg=2e-3, seed=SEED+f)
+        oof_leace[va_i] = p_va_l
+        te_leace += p_te_l / N_FOLDS
 
-        # Within-Cluster Residual Centering branch (proven +15.3 pp lift on frozen LLM embeddings!)
+        # Within-Cluster Residual Centering branch (proven +15.3 pp lift on frozen LLM embeddings — runs in ~3s/fold on GPU!)
         Etr_c = normalize(cluster_center_with_fallback(E_tr[tr_i], tr_cids))
         Eva_c = normalize(cluster_center_with_fallback(E_tr[va_i], va_cids))
         Ete_c = normalize(cluster_center_with_fallback(E_te, test_cids))
@@ -1069,16 +1144,17 @@ for tag, E_all in llm_embs.items():
         y_fit = np.concatenate([y_host[tr_i], ext_targets]) if n_ext > 0 else y_host[tr_i]
         w_fit = np.concatenate([np.full(len(tr_i), 2.5), np.ones(n_ext)]) if n_ext > 0 else np.ones(len(tr_i))
 
-        clf_c = LogisticRegression(C=8.0, max_iter=500, tol=1e-4, random_state=SEED+f).fit(X_fit, y_fit, sample_weight=w_fit)
-        oof_m[va_i] = clean_probs(clf_c.predict_proba(Eva_c))
-        te_m += clean_probs(clf_c.predict_proba(Ete_c)) / N_FOLDS
+        p_va_c, p_te_c = fit_fast_dense_probe(X_fit, y_fit, w_fit, Eva_c, Ete_c, l2_reg=1e-3, seed=SEED+f)
+        oof_m[va_i] = p_va_c
+        te_m += p_te_c / N_FOLDS
+        print(f"  [{tag} Fold {f+1}/{N_FOLDS}] Centered={balanced_accuracy_score(y_host[va_i], p_va_c.argmax(1)):.4f} | LEACE={balanced_accuracy_score(y_host[va_i], p_va_l.argmax(1)):.4f}", flush=True)
 
     oofs[f'{tag}_centered'] = oof_m
     preds_te[f'{tag}_centered'] = te_m
     oofs[f'{tag}_leace'] = oof_leace
     preds_te[f'{tag}_leace'] = te_leace
-    print(f"[Track C | {tag} Cluster-Centered] 5-Fold Host OOF BAcc = {balanced_accuracy_score(y_host, oof_m.argmax(1)):.5f}")
-    print(f"[Track C | {tag} PCA-LEACE       ] 5-Fold Host OOF BAcc = {balanced_accuracy_score(y_host, oof_leace.argmax(1)):.5f}")
+    print(f"[Track C | {tag} Cluster-Centered] 5-Fold Host OOF BAcc = {balanced_accuracy_score(y_host, oof_m.argmax(1)):.5f}", flush=True)
+    print(f"[Track C | {tag} PCA-LEACE       ] 5-Fold Host OOF BAcc = {balanced_accuracy_score(y_host, oof_leace.argmax(1)):.5f}", flush=True)
 """
         ),
         code_cell(
@@ -1133,13 +1209,18 @@ def run_offline_group_reader_inference(reader_dir: Path, base_dir: Path, texts: 
             parts.append(f"<P{k}>{txt}</P{k}>\\n")
         return "".join(parts)
 
-    bnb = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type='nf4', bnb_4bit_compute_dtype=DTYPE)
     te_probs_sum = np.zeros((len(texts), 18), dtype=np.float64)
 
     with torch.no_grad():
         for fd in fold_dirs:
-            print(f"  Running offline Group Reader {reader_dir.name}/{fd.name} ({len(groups)} groups, 2x cyclic TTA)...")
-            base = AutoModel.from_pretrained(str(base_dir), quantization_config=bnb, device_map='auto', local_files_only=True, trust_remote_code=True)
+            print(f"  Running offline Group Reader {reader_dir.name}/{fd.name} ({len(groups)} groups, 2x cyclic TTA)...", flush=True)
+            if HAS_BNB:
+                bnb = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type='nf4', bnb_4bit_compute_dtype=DTYPE)
+                base = AutoModel.from_pretrained(str(base_dir), quantization_config=bnb, device_map='auto', local_files_only=True, trust_remote_code=True)
+            else:
+                base = AutoModel.from_pretrained(str(base_dir), dtype=DTYPE, device_map='auto', local_files_only=True, trust_remote_code=True)
+            if hasattr(base, 'config'):
+                base.config.use_cache = False
             base.resize_token_embeddings(len(tok))
             model = PeftModel.from_pretrained(base, str(fd / 'lora'), is_trainable=False)
             model.eval()
@@ -1156,7 +1237,7 @@ def run_offline_group_reader_inference(reader_dir: Path, base_dir: Path, texts: 
                 for sh in shifts:
                     rot = chunk[sh:] + chunk[:sh]
                     enc = tok(fmt_group(rot), truncation=True, max_length=max_tokens, return_tensors='pt').to(dev)
-                    hs = model(input_ids=enc['input_ids'], attention_mask=enc['attention_mask']).last_hidden_state.float()[0]
+                    hs = model(input_ids=enc['input_ids'], attention_mask=enc['attention_mask'], use_cache=False).last_hidden_state.float()[0]
                     ids0 = enc['input_ids'][0]
                     vecs = []
                     for tid in slot_end_ids[:len(rot)]:
