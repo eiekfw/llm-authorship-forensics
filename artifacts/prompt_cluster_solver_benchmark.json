@@ -1,0 +1,63 @@
+{
+  "baseline_phase3_bacc": 0.46265,
+  "best_cos_threshold": 0.3,
+  "best_hungarian_bacc": 0.65162,
+  "lift_pp": 18.9,
+  "sweep": [
+    {
+      "cos_threshold": 0.18,
+      "cluster_ari": 0.9639,
+      "median_cluster_size": 18.0,
+      "soft_exclusivity_bacc": 0.60269,
+      "hungarian_bacc": 0.63902,
+      "lift_hungarian_pp": 17.64
+    },
+    {
+      "cos_threshold": 0.22,
+      "cluster_ari": 0.9924,
+      "median_cluster_size": 18.0,
+      "soft_exclusivity_bacc": 0.609,
+      "hungarian_bacc": 0.64754,
+      "lift_hungarian_pp": 18.49
+    },
+    {
+      "cos_threshold": 0.26,
+      "cluster_ari": 0.9985,
+      "median_cluster_size": 18.0,
+      "soft_exclusivity_bacc": 0.61122,
+      "hungarian_bacc": 0.65088,
+      "lift_hungarian_pp": 18.82
+    },
+    {
+      "cos_threshold": 0.3,
+      "cluster_ari": 0.9996,
+      "median_cluster_size": 18.0,
+      "soft_exclusivity_bacc": 0.61196,
+      "hungarian_bacc": 0.65162,
+      "lift_hungarian_pp": 18.9
+    },
+    {
+      "cos_threshold": 0.34,
+      "cluster_ari": 0.9919,
+      "median_cluster_size": 18.0,
+      "soft_exclusivity_bacc": 0.61048,
+      "hungarian_bacc": 0.64755,
+      "lift_hungarian_pp": 18.49
+    },
+    {
+      "cos_threshold": 0.38,
+      "cluster_ari": 0.9694,
+      "median_cluster_size": 18.0,
+      "soft_exclusivity_bacc": 0.60937,
+      "hungarian_bacc": 0.64087,
+      "lift_hungarian_pp": 17.82
+    }
+  ],
+  "uneven_incomplete_stress": {
+    "kept_fraction": 0.6991,
+    "raw_bacc": 0.46167,
+    "soft_exclusivity_bacc": 0.53447,
+    "hungarian_bacc": 0.55084,
+    "lift_hungarian_pp": 8.92
+  }
+}
