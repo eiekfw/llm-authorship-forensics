@@ -152,7 +152,7 @@ for p in sorted(DATA_ROOT.rglob('*')):
 import numpy as np
 import pandas as pd
 from sklearn.model_selection import StratifiedGroupKFold
-from sklearn.metrics import balanced_accuracy_score, log_loss
+from sklearn.metrics import adjusted_rand_score, balanced_accuracy_score, log_loss
 
 SEED = 42
 N_FOLDS = 5
@@ -588,7 +588,7 @@ from sklearn.calibration import CalibratedClassifierCV
 from sklearn.decomposition import PCA
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import balanced_accuracy_score, log_loss
+from sklearn.metrics import adjusted_rand_score, balanced_accuracy_score, log_loss
 from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.preprocessing import OneHotEncoder, RobustScaler, StandardScaler, normalize
 from sklearn.svm import LinearSVC
@@ -821,6 +821,51 @@ def reconstruct_prompt_clusters(embeddings, cos_threshold: float = 0.30, max_siz
                     final_labels[s_idx[st:st + max_size]] = next_cid; next_cid += 1
     return final_labels
 
+def compute_cluster_cohesion(embeddings, cluster_ids: np.ndarray) -> dict[int, float]:
+    Xn = normalize(embeddings) if issparse(embeddings) else normalize(np.nan_to_num(np.asarray(embeddings, dtype=np.float32), nan=0.0))
+    cohesion = {}
+    for cid in np.unique(cluster_ids):
+        idx = np.where(cluster_ids == cid)[0]
+        if len(idx) < 2:
+            cohesion[int(cid)] = 0.0
+        else:
+            sub = Xn[idx]
+            sim = (sub @ sub.T).toarray() if issparse(sub) else (sub @ sub.T)
+            n = len(idx)
+            cohesion[int(cid)] = float((sim.sum() - np.trace(sim)) / max(1, n * (n - 1)))
+    return cohesion
+
+def calibrate_prompt_threshold(emb_tr, prompt_ids_tr: np.ndarray, folds_tr: np.ndarray) -> tuple[float, float, float]:
+    m0 = (folds_tr == 0)
+    sub_e = emb_tr[m0]
+    sub_p = prompt_ids_tr[m0]
+    best_t, best_ari = 0.30, -1.0
+    for t in np.linspace(0.06, 0.86, 21):
+        lbl = reconstruct_prompt_clusters(sub_e, cos_threshold=float(t), max_size=18)
+        ari = float(adjusted_rand_score(sub_p, lbl))
+        if ari > best_ari:
+            best_ari, best_t = ari, float(t)
+    # Compute 5th-percentile true same-prompt intra-cluster cosine similarity for cohesion guard
+    true_coh = compute_cluster_cohesion(sub_e, pd.Categorical(sub_p).codes)
+    vals = [v for v in true_coh.values() if v > 0]
+    min_coh = max(0.20, float(np.percentile(vals, 5)) - 0.06) if vals else 0.35
+    return best_t, best_ari, min_coh
+
+def enforce_cohesion_guard(embeddings, cluster_ids: np.ndarray, min_cohesion: float, min_size: int = 3) -> tuple[np.ndarray, np.ndarray]:
+    coh = compute_cluster_cohesion(embeddings, cluster_ids)
+    out = cluster_ids.copy()
+    valid_mask = np.zeros(len(cluster_ids), dtype=bool)
+    next_id = int(out.max()) + 1 if len(out) else 1
+    for cid in np.unique(cluster_ids):
+        idx = np.where(cluster_ids == cid)[0]
+        if len(idx) >= min_size and coh[int(cid)] >= min_cohesion:
+            valid_mask[idx] = True
+        elif len(idx) >= 2 and coh[int(cid)] < min_cohesion:
+            # Break low-cohesion false merges back into singletons so garbage centroids are NEVER subtracted!
+            for r in idx:
+                out[r] = next_id; next_id += 1
+    return out, valid_mask
+
 def cluster_center_with_fallback(X: np.ndarray, cids: np.ndarray, fallback_X: np.ndarray | None = None) -> np.ndarray:
     out = X.copy()
     for cid in np.unique(cids):
@@ -853,12 +898,14 @@ def probs_to_logits(p: np.ndarray) -> np.ndarray:
 """
         ),
         code_cell(
-            """# Step 1: Fast Host+Test Only Feature Extraction (ZERO ext12k bloat -> 2.6h faster & +7pp higher OOF!)
-def extract_hf_embeddings(model_dir: Path, texts: list[str], tag: str = 'model', multi_layer: bool = True, batch_size: int = 16, max_len: int = 300) -> np.ndarray:
+            """# Step 1: Fast Host+Test Only Feature Extraction (Official Qwen3-Embedding Last-Token Pooling + Auto-Calibrated Cohesion Guard!)
+def extract_hf_embeddings(model_dir: Path, texts: list[str], tag: str = 'model', multi_layer: bool = True, pooling: str = 'mean', batch_size: int = 16, max_len: int = 300) -> np.ndarray:
     from transformers import AutoTokenizer, AutoModel, BitsAndBytesConfig
     tok = AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True, trust_remote_code=True)
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
+    if pooling == 'last_token':
+        tok.padding_side = 'left'
     load_kw = dict(local_files_only=True, output_hidden_states=multi_layer, trust_remote_code=True)
     if HAS_BNB:
         bnb = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type='nf4', bnb_4bit_compute_dtype=DTYPE)
@@ -869,9 +916,11 @@ def extract_hf_embeddings(model_dir: Path, texts: list[str], tag: str = 'model',
         model.config.use_cache = False
     model.eval()
 
-    order = np.argsort([len(t) for t in texts])
+    eos = tok.eos_token or ''
+    proc_texts = [(t + eos) if (pooling == 'last_token' and eos and not t.endswith(eos)) else t for t in texts]
+    order = np.argsort([len(t) for t in proc_texts])
     inv_order = np.argsort(order)
-    sorted_texts = [texts[i] for i in order]
+    sorted_texts = [proc_texts[i] for i in order]
     vecs = []
     dev = next(model.parameters()).device
     t_s = time.perf_counter()
@@ -893,6 +942,10 @@ def extract_hf_embeddings(model_dir: Path, texts: list[str], tag: str = 'model',
                     mp = (h * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-6)
                     lvecs.append(F.normalize(mp, p=2, dim=-1))
                 vecs.append(torch.cat(lvecs, dim=-1).cpu().numpy())
+            elif pooling == 'last_token':
+                # Official Qwen3-Embedding recipe: left-padded final token representation!
+                h = out.last_hidden_state[:, -1, :].float()
+                vecs.append(F.normalize(h, p=2, dim=-1).cpu().numpy())
             else:
                 h = out.last_hidden_state.float()
                 mp = (h * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-6)
@@ -912,24 +965,28 @@ n_tr, n_te = len(tr_texts), len(test_texts)
 tr_te_raw = tr_texts + test_texts
 tr_te_typo = [typo_guard_prefix(t) + t for t in tr_te_raw]
 
-# 1A. Topic Embeddings for Cluster-Blind Prompt Reconstruction (AND reused as a free 5th model!)
+# 1A. Topic Embeddings for Cluster-Blind Prompt Reconstruction (Official Last-Token Pooling + Auto-Calibrated Threshold!)
 emb_topic_dense = None
 if EMB8B_DIR is not None and HAS_CUDA:
-    print(f"[Step 1A] Extracting Qwen3-Embedding-8B vectors ({len(tr_te_raw)} host+test passages, max_len=256)...", flush=True)
-    emb_topic_dense = extract_hf_embeddings(EMB8B_DIR, tr_te_raw, tag='emb8b', multi_layer=False, batch_size=24, max_len=256)
+    print(f"[Step 1A] Extracting Qwen3-Embedding-8B LAST-TOKEN vectors ({len(tr_te_raw)} host+test passages, max_len=256)...", flush=True)
+    emb_topic_dense = extract_hf_embeddings(EMB8B_DIR, tr_te_raw, tag='emb8b', multi_layer=False, pooling='last_token', batch_size=24, max_len=256)
     emb_topic_tr = emb_topic_dense[:n_tr]
     emb_topic_te = emb_topic_dense[n_tr:]
-    COS_THR = 0.30
 else:
     print("[Step 1A] No GPU embedding model attached — using sparse TF-IDF cosine vectors for prompt clustering...", flush=True)
     v_top = TfidfVectorizer(ngram_range=(1, 2), min_df=2, max_features=25000, sublinear_tf=True)
     emb_tr_te = v_top.fit_transform(tr_te_raw)
     emb_topic_tr = emb_tr_te[:n_tr]
     emb_topic_te = emb_tr_te[n_tr:]
-    COS_THR = 0.78
 
-test_cids = reconstruct_prompt_clusters(emb_topic_te, cos_threshold=COS_THR, max_size=18)
-print(f"Reconstructed {len(np.unique(test_cids))} test prompt clusters (median size={np.median(np.unique(test_cids, return_counts=True)[1]):.1f})", flush=True)
+COS_THR, TRAIN_ARI, MIN_COHESION = calibrate_prompt_threshold(emb_topic_tr, train['prompt_id'].to_numpy(), train['fold'].to_numpy())
+raw_test_cids = reconstruct_prompt_clusters(emb_topic_te, cos_threshold=COS_THR, max_size=18)
+test_cids, test_valid_cluster_mask = enforce_cohesion_guard(emb_topic_te, raw_test_cids, min_cohesion=MIN_COHESION, min_size=3)
+print(
+    f"[Cluster Audit] Auto COS_THR={COS_THR:.3f} | Train Prompt-ARI={TRAIN_ARI:.4f} | MinCohesionGuard={MIN_COHESION:.3f}\\n"
+    f"  Test clusters={len(np.unique(test_cids))} | Valid high-cohesion rows={int(test_valid_cluster_mask.sum())}/{n_te}",
+    flush=True,
+)
 
 # 1B. Multi-Layer LLM Authorship Hidden States (Host+Test ONLY -> ~45 min Commit / ~110 min Submit!)
 llm_embs = {}
@@ -939,7 +996,7 @@ for tag, mdir in [('qwen8b', QWEN8B_DIR), ('qwen14b', QWEN14B_DIR)]:
             print(f"[Step 1B] Skipping {tag} dense extraction on {TOTAL_VRAM_GB:.1f}GB without bitsandbytes (keeping fast Qwen3-8B!).", flush=True)
             continue
         print(f"[Step 1B] Extracting multi-layer hidden states from {tag} ({len(tr_te_typo)} host+test passages, max_len=300)...", flush=True)
-        llm_embs[tag] = extract_hf_embeddings(mdir, tr_te_typo, tag=tag, multi_layer=True, batch_size=16, max_len=300)
+        llm_embs[tag] = extract_hf_embeddings(mdir, tr_te_typo, tag=tag, multi_layer=True, pooling='mean', batch_size=16, max_len=300)
 """
         ),
         code_cell(
@@ -1276,29 +1333,41 @@ def fit_temp(logits, y_t):
         return float(log_loss(y_t, clean_probs(softmax(logits / t, axis=1)), labels=np.arange(18)))
     return float(minimize_scalar(obj, bounds=(0.2, 5.0), method='bounded').x)
 
-ens_oof = np.zeros((n_tr, 18), dtype=np.float64)
-ens_te = np.zeros((n_te, 18), dtype=np.float64)
-fold_weights = []
-for f in range(N_FOLDS):
-    tr_m, va_m = (folds != f), (folds == f)
-    cal_tr, cal_va, cal_te = [], [], []
-    for k in keys:
-        z_all, z_te = probs_to_logits(oofs[k]), probs_to_logits(preds_te[k])
-        t = fit_temp(z_all[tr_m], y_host[tr_m])
-        cal_tr.append(z_all[tr_m] / t); cal_va.append(z_all[va_m] / t); cal_te.append(z_te / t)
-    if len(keys) == 1:
-        w = np.array([1.0])
-    else:
-        def obj_w(rw):
-            w_ = softmax(rw)
-            return float(log_loss(y_host[tr_m], clean_probs(softmax(sum(wi * z for wi, z in zip(w_, cal_tr)), axis=1)), labels=np.arange(18)))
-        w = softmax(minimize(obj_w, np.zeros(len(keys)), method='BFGS').x)
-    fold_weights.append(w)
-    ens_oof[va_m] = clean_probs(softmax(sum(wi * z for wi, z in zip(w, cal_va)), axis=1))
-    ens_te += clean_probs(softmax(sum(wi * z for wi, z in zip(w, cal_te)), axis=1)) / N_FOLDS
+# Build TWO calibrated ensembles:
+#   1) Full Ensemble (includes Cluster-Centered tracks -> used ONLY on verified high-cohesion clusters!)
+#   2) Safe Cluster-Free Ensemble (mv_lr + mv_svc + LEACE + LoRA -> fallback for singletons / low-cohesion rows!)
+safe_keys = [k for k in keys if ('centered' not in k and 'joint_sty' not in k)] or keys
 
-avg_w = np.mean(fold_weights, axis=0)
-print("Learned Ensemble Weights:", {k: round(float(wi), 3) for k, wi in zip(keys, avg_w)}, flush=True)
+def fit_ensemble(use_keys: list[str]):
+    e_oof = np.zeros((n_tr, 18), dtype=np.float64)
+    e_te = np.zeros((n_te, 18), dtype=np.float64)
+    fw = []
+    for f in range(N_FOLDS):
+        tr_m, va_m = (folds != f), (folds == f)
+        cal_tr, cal_va, cal_te = [], [], []
+        for k in use_keys:
+            z_all, z_te = probs_to_logits(oofs[k]), probs_to_logits(preds_te[k])
+            t = fit_temp(z_all[tr_m], y_host[tr_m])
+            cal_tr.append(z_all[tr_m] / t); cal_va.append(z_all[va_m] / t); cal_te.append(z_te / t)
+        if len(use_keys) == 1:
+            w = np.array([1.0])
+        else:
+            def obj_w(rw):
+                w_ = softmax(rw)
+                return float(log_loss(y_host[tr_m], clean_probs(softmax(sum(wi * z for wi, z in zip(w_, cal_tr)), axis=1)), labels=np.arange(18)))
+            w = softmax(minimize(obj_w, np.zeros(len(use_keys)), method='BFGS').x)
+        fw.append(w)
+        e_oof[va_m] = clean_probs(softmax(sum(wi * z for wi, z in zip(w, cal_va)), axis=1))
+        e_te += clean_probs(softmax(sum(wi * z for wi, z in zip(w, cal_te)), axis=1)) / N_FOLDS
+    return e_oof, e_te, np.mean(fw, axis=0)
+
+ens_oof, ens_te_full, avg_w = fit_ensemble(keys)
+safe_oof, ens_te_safe, safe_w = fit_ensemble(safe_keys)
+print("Full Ensemble Weights:", {k: round(float(wi), 3) for k, wi in zip(keys, avg_w)}, flush=True)
+print(f"Cluster-Free Safe OOF BAcc ({len(safe_keys)} tracks) = {balanced_accuracy_score(y_host, safe_oof.argmax(1)):.5f}", flush=True)
+
+# Route each test row safely: use Full Ensemble ONLY if verified high-cohesion cluster, else Safe Cluster-Free Ensemble!
+ens_te = np.where(test_valid_cluster_mask[:, None], ens_te_full, ens_te_safe)
 
 if extra_te_readers:
     r_avg = sum(p for _, p in extra_te_readers) / len(extra_te_readers)
@@ -1318,11 +1387,13 @@ print(
     flush=True,
 )
 
-if len(test) >= 180 and hung_oof_bacc > raw_oof_bacc + 0.005:
+# Apply Rectangular Hungarian ONLY to verified high-cohesion clusters (TRAIN_ARI >= 0.85 and test_valid_cluster_mask active!)
+if len(test) >= 180 and TRAIN_ARI >= 0.85 and test_valid_cluster_mask.sum() >= 30 and hung_oof_bacc > raw_oof_bacc + 0.005:
     final_preds = solve_within_cluster_hungarian(ens_te, test_cids, min_size=3)
-    print("Applied Cluster-Blind Rectangular Hungarian Mutual-Exclusivity Solver on hidden test clusters!", flush=True)
+    print(f"Applied Cohesion-Guarded Rectangular Hungarian on {int(test_valid_cluster_mask.sum())}/{len(test)} verified test rows!", flush=True)
 else:
     final_preds = np.argmax(ens_te, axis=1)
+    print("Used Safe Argmax (unclustered / small test / low ARI fallback).", flush=True)
 
 sub = pd.DataFrame({
     'id': test_ids.values,
