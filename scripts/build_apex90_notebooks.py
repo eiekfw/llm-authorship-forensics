@@ -87,12 +87,11 @@ print(res.stdout if res.returncode == 0 else 'nvidia-smi not available (CPU envi
 """
         ),
         code_cell(
-            """# 2. Install Pinned Training Stack
+            """# 2. Install ONLY Missing/Needed HF Packages (NEVER upgrade scipy/scikit-learn in-place — avoids Colab scipy._lib._array_api ImportError!)
 subprocess.run(
     [
         sys.executable, '-m', 'pip', 'install', '-q', '--upgrade',
-        'transformers>=4.51.0', 'datasets', 'accelerate', 'peft',
-        'bitsandbytes', 'scikit-learn', 'scipy', 'pyarrow', 'kaggle',
+        'transformers>=4.51.0', 'accelerate', 'peft', 'bitsandbytes',
     ],
     check=True,
 )
@@ -431,10 +430,15 @@ def train_bi_group_reader(
         del m1, opt1, sched1
         gc.collect(); torch.cuda.empty_cache()
 
-    # --- Stage 2: Host 5-Fold Unseen-Prompt Fine-Tuning (Full 18-Passage Prompt Context at Eval!) ---
+    # --- Stage 2: Host 5-Fold Unseen-Prompt Fine-Tuning (Auto-Resumes Already-Finished Folds!) ---
     for f in folds_to_run:
         fold_dir = save_root / f'fold_{f}'
         fold_dir.mkdir(exist_ok=True)
+        va_idx_chk = train.index[train['fold'] == f].to_numpy()
+        if (fold_dir / 'head.pt').exists() and (fold_dir / 'lora').exists() and (oof_probs[va_idx_chk].sum(axis=1) > 0).all():
+            prev_bacc = balanced_accuracy_score(train.loc[va_idx_chk, 'target'], oof_probs[va_idx_chk].argmax(1))
+            print(f"  [Fold {f}] Already completed & cached in Drive (BAcc={prev_bacc:.5f}) — skipping!", flush=True)
+            continue
         warm_lora = (s1_ckpt / 'lora') if (s1_ckpt / 'lora').exists() else None
         model = BiGroupReaderModel(backbone_name, lora_r=32, pretrained_lora_dir=warm_lora)
         device = next(model.head.parameters()).device
