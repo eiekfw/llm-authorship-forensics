@@ -526,6 +526,11 @@ COMP_DIR = resolve_existing(
 )
 assert COMP_DIR is not None and (COMP_DIR / 'train.csv').exists(), "Competition train.csv not found!"
 
+BGE_DIR = resolve_existing(
+    '/kaggle/input/models/baai/bge-large-en-v1.5/transformers/default/1',
+    '/kaggle/input/bge-large-en-v1-5',
+    '/kaggle/input/datasets/baai/bge-large-en-v1-5',
+)
 EMB8B_DIR = resolve_existing(
     '/kaggle/input/models/qwen-lm/qwen-3-embedding/transformers/8b/1',
     '/kaggle/input/qwen-3-embedding/transformers/8b/1',
@@ -879,13 +884,18 @@ n_tr, n_te = len(tr_texts), len(test_texts)
 tr_te_raw = tr_texts + test_texts
 tr_te_typo = [typo_guard_prefix(t) + t for t in tr_te_raw]
 
-# 1A. Topic Embeddings for Cluster-Blind Prompt Reconstruction (Official Qwen3-Embedding Instruction + Last-Token Pooling!)
+# 1A. Topic Embeddings for Cluster-Blind Prompt Reconstruction (BGE-large 60s ARI=1.00 preferred; else fast EMB8B max_len=192!)
 emb_topic_dense = None
-if EMB8B_DIR is not None and HAS_CUDA:
+if BGE_DIR is not None and HAS_CUDA:
+    print(f"[Step 1A] Extracting BGE-large-en-v1.5 vectors ({len(tr_te_raw)} host+test passages, ~60s, ARI~1.00)...", flush=True)
+    emb_topic_dense = extract_hf_embeddings(BGE_DIR, tr_te_raw, tag='bge_large', multi_layer=False, pooling='mean', batch_size=64, max_len=256)
+    emb_topic_tr = emb_topic_dense[:n_tr]
+    emb_topic_te = emb_topic_dense[n_tr:]
+elif EMB8B_DIR is not None and HAS_CUDA:
     emb_inst = "Instruct: Group passages that answer the same writing prompt\\nQuery: "
     tr_te_emb = [emb_inst + t for t in tr_te_raw]
-    print(f"[Step 1A] Extracting Qwen3-Embedding-8B LAST-TOKEN vectors ({len(tr_te_emb)} host+test passages, max_len=272)...", flush=True)
-    emb_topic_dense = extract_hf_embeddings(EMB8B_DIR, tr_te_emb, tag='emb8b', multi_layer=False, pooling='last_token', batch_size=24, max_len=272)
+    print(f"[Step 1A] Extracting Qwen3-Embedding-8B LAST-TOKEN vectors ({len(tr_te_emb)} host+test passages, max_len=192)...", flush=True)
+    emb_topic_dense = extract_hf_embeddings(EMB8B_DIR, tr_te_emb, tag='emb8b', multi_layer=False, pooling='last_token', batch_size=32, max_len=192)
     emb_topic_tr = emb_topic_dense[:n_tr]
     emb_topic_te = emb_topic_dense[n_tr:]
 else:
@@ -1232,38 +1242,47 @@ def run_v3_fast_qlora_inference(reader_dir: Path, base_dir: Path, texts: list[st
     te_probs_sum = np.zeros((len(texts), 18), dtype=np.float64)
 
     with torch.no_grad():
+        print(f"  [v3 FastQLoRA] Loading base model ONCE from {base_dir} (hot-swapping {len(fold_dirs)} LoRA folds -> saves ~80 min!)...", flush=True)
+        if HAS_BNB:
+            bnb = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type='nf4', bnb_4bit_compute_dtype=DTYPE)
+            base = AutoModel.from_pretrained(str(base_dir), quantization_config=bnb, device_map='auto', local_files_only=True, trust_remote_code=True)
+        else:
+            base = AutoModel.from_pretrained(str(base_dir), dtype=DTYPE, device_map='auto', local_files_only=True, trust_remote_code=True)
+        if hasattr(base, 'config'): base.config.use_cache = False
+
+        model = PeftModel.from_pretrained(base, str(fold_dirs[0] / 'lora'), adapter_name=fold_dirs[0].name, is_trainable=False)
+        for fd in fold_dirs[1:]:
+            model.load_adapter(str(fd / 'lora'), adapter_name=fd.name)
+        model.eval(); dev = next(model.parameters()).device
+
         for fd in fold_dirs:
+            model.set_adapter(fd.name)
             print(f"  [v3 FastQLoRA] {reader_dir.name}/{fd.name} ({len(texts)} texts)...", flush=True)
-            if HAS_BNB:
-                bnb = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type='nf4', bnb_4bit_compute_dtype=DTYPE)
-                base = AutoModel.from_pretrained(str(base_dir), quantization_config=bnb, device_map='auto', local_files_only=True, trust_remote_code=True)
-            else:
-                base = AutoModel.from_pretrained(str(base_dir), dtype=DTYPE, device_map='auto', local_files_only=True, trust_remote_code=True)
-            if hasattr(base, 'config'): base.config.use_cache = False
-            model = PeftModel.from_pretrained(base, str(fd / 'lora'), is_trainable=False)
-            model.eval(); dev = next(model.parameters()).device
             st_d = torch.load(fd / 'head.pt', map_location=dev)
             norm = nn.LayerNorm(model.config.hidden_size).to(dev); norm.load_state_dict(st_d['norm']); norm.eval()
             head = nn.Linear(model.config.hidden_size, 18).to(dev); head.load_state_dict(st_d['head']); head.eval()
 
             preds_b = []
             t_f = time.perf_counter()
-            log_ev = max(1, (len(s_texts) // 16) // 4)
-            for bi, i in enumerate(range(0, len(s_texts), 16)):
-                enc = tok(s_texts[i:i+16], padding=True, truncation=True, max_length=max_tokens, return_tensors='pt').to(dev)
+            log_ev = max(1, (len(s_texts) // 24) // 4)
+            for bi, i in enumerate(range(0, len(s_texts), 24)):
+                enc = tok(s_texts[i:i+24], padding=True, truncation=True, max_length=max_tokens, return_tensors='pt').to(dev)
                 hs = model(input_ids=enc['input_ids'], attention_mask=enc['attention_mask'], use_cache=False).last_hidden_state.float()
                 mask = enc['attention_mask'].unsqueeze(-1).float()
                 pooled = (hs * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-6)
                 preds_b.append(softmax(head(norm(pooled)).cpu().numpy(), axis=1))
-                if (bi + 1) % log_ev == 0 or (i + 16) >= len(s_texts):
-                    done = min(len(s_texts), i + 16)
+                if (bi + 1) % log_ev == 0 or (i + 24) >= len(s_texts):
+                    done = min(len(s_texts), i + 24)
                     el = time.perf_counter() - t_f
                     eta_m = (el / done) * (len(s_texts) - done) / 60.0
                     print(f"    [{fd.name}] {done}/{len(s_texts)} | elapsed={el/60:.1f}m | ETA={eta_m:.1f}m", flush=True)
             fold_p = np.vstack(preds_b)[inv_order]
             te_probs_sum += clean_probs(fold_p) / len(fold_dirs)
-            del model, base, norm, head
-            gc.collect(); torch.cuda.empty_cache()
+            del norm, head
+            if HAS_CUDA: torch.cuda.empty_cache()
+
+        del model, base
+        gc.collect(); torch.cuda.empty_cache()
     return clean_probs(te_probs_sum)
 
 extra_te_readers = []
