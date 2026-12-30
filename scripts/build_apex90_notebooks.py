@@ -1103,7 +1103,27 @@ if nn is not None:
             h = self.cross_attn(u.unsqueeze(0)).squeeze(0)
             return self.cls_head(h), self.aux_head(e)
 
+def patch_peft_torchao():
+    # Bypass Kaggle Latest Container Image bug: peft raises ImportError when torchao 0.10.0 < 0.16.0.
+    try:
+        import peft.import_utils as piu
+        piu.is_torchao_available = lambda: False
+    except Exception:
+        pass
+    try:
+        import peft.tuners.lora.torchao as pt
+        pt.is_torchao_available = lambda: False
+    except Exception:
+        pass
+    for mod in list(sys.modules.values()):
+        if mod is not None and getattr(mod, '__name__', '').startswith('peft') and hasattr(mod, 'is_torchao_available'):
+            try:
+                setattr(mod, 'is_torchao_available', lambda: False)
+            except Exception:
+                pass
+
 def run_v2_bi_group_reader_inference(reader_dir: Path, base_dir: Path, texts: list[str], cluster_ids: np.ndarray) -> np.ndarray | None:
+    patch_peft_torchao()
     from transformers import AutoTokenizer, AutoModel, BitsAndBytesConfig
     from peft import PeftModel
 
@@ -1162,6 +1182,7 @@ def run_v2_bi_group_reader_inference(reader_dir: Path, base_dir: Path, texts: li
     return clean_probs(te_probs_sum)
 
 def run_v1_causal_group_reader_inference(reader_dir: Path, base_dir: Path, texts: list[str], cluster_ids: np.ndarray) -> np.ndarray | None:
+    patch_peft_torchao()
     from transformers import AutoTokenizer, AutoModel, BitsAndBytesConfig
     from peft import PeftModel
 
@@ -1225,6 +1246,7 @@ def run_v1_causal_group_reader_inference(reader_dir: Path, base_dir: Path, texts
     return clean_probs(te_probs_sum)
 
 def run_v3_fast_qlora_inference(reader_dir: Path, base_dir: Path, texts: list[str]) -> np.ndarray | None:
+    patch_peft_torchao()
     from transformers import AutoTokenizer, AutoModel, BitsAndBytesConfig
     from peft import PeftModel
 
