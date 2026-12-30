@@ -824,9 +824,23 @@ def probs_to_logits(p: np.ndarray) -> np.ndarray:
         ),
         code_cell(
             """# Step 1: Fast Host+Test Only Feature Extraction (Official Qwen3-Embedding Last-Token Pooling + Auto-Calibrated Cohesion Guard!)
+def load_local_tokenizer(model_dir: Path):
+    from transformers import AutoTokenizer, BertTokenizer
+    for kw in (
+        dict(local_files_only=True, trust_remote_code=True),
+        dict(local_files_only=True, use_fast=False, trust_remote_code=True),
+    ):
+        try:
+            return AutoTokenizer.from_pretrained(str(model_dir), **kw)
+        except Exception:
+            pass
+    if (model_dir / 'vocab.txt').exists():
+        return BertTokenizer(vocab_file=str(model_dir / 'vocab.txt'), do_lower_case=True)
+    raise RuntimeError(f"Could not load tokenizer from {model_dir}")
+
 def extract_hf_embeddings(model_dir: Path, texts: list[str], tag: str = 'model', multi_layer: bool = True, pooling: str = 'mean', batch_size: int = 16, max_len: int = 300) -> np.ndarray:
-    from transformers import AutoTokenizer, AutoModel, BitsAndBytesConfig
-    tok = AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True, trust_remote_code=True)
+    from transformers import AutoModel, BitsAndBytesConfig
+    tok = load_local_tokenizer(model_dir)
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
     if pooling == 'last_token':
@@ -890,21 +904,26 @@ n_tr, n_te = len(tr_texts), len(test_texts)
 tr_te_raw = tr_texts + test_texts
 tr_te_typo = [typo_guard_prefix(t) + t for t in tr_te_raw]
 
-# 1A. Topic Embeddings for Cluster-Blind Prompt Reconstruction (BGE-large 60s ARI=1.00 preferred; else fast EMB8B max_len=192!)
+# 1A. Topic Embeddings for Cluster-Blind Prompt Reconstruction (BGE-large 60s ARI=1.00 preferred; safe fallback to EMB8B!)
 emb_topic_dense = None
 if BGE_DIR is not None and HAS_CUDA:
-    print(f"[Step 1A] Extracting BGE-large-en-v1.5 vectors ({len(tr_te_raw)} host+test passages, ~60s, ARI~1.00)...", flush=True)
-    emb_topic_dense = extract_hf_embeddings(BGE_DIR, tr_te_raw, tag='bge_large', multi_layer=False, pooling='mean', batch_size=64, max_len=256)
-    emb_topic_tr = emb_topic_dense[:n_tr]
-    emb_topic_te = emb_topic_dense[n_tr:]
-elif EMB8B_DIR is not None and HAS_CUDA:
+    try:
+        print(f"[Step 1A] Extracting BGE-large-en-v1.5 vectors ({len(tr_te_raw)} host+test passages, ~60s, ARI~1.00)...", flush=True)
+        emb_topic_dense = extract_hf_embeddings(BGE_DIR, tr_te_raw, tag='bge_large', multi_layer=False, pooling='mean', batch_size=64, max_len=256)
+        emb_topic_tr = emb_topic_dense[:n_tr]
+        emb_topic_te = emb_topic_dense[n_tr:]
+    except Exception as exc:
+        print(f"  [WARN] BGE-large failed ({exc}); falling back cleanly!", flush=True)
+        emb_topic_dense = None
+
+if emb_topic_dense is None and EMB8B_DIR is not None and HAS_CUDA:
     emb_inst = "Instruct: Group passages that answer the same writing prompt\\nQuery: "
     tr_te_emb = [emb_inst + t for t in tr_te_raw]
     print(f"[Step 1A] Extracting Qwen3-Embedding-8B LAST-TOKEN vectors ({len(tr_te_emb)} host+test passages, max_len=192)...", flush=True)
     emb_topic_dense = extract_hf_embeddings(EMB8B_DIR, tr_te_emb, tag='emb8b', multi_layer=False, pooling='last_token', batch_size=32, max_len=192)
     emb_topic_tr = emb_topic_dense[:n_tr]
     emb_topic_te = emb_topic_dense[n_tr:]
-else:
+elif emb_topic_dense is None:
     print("[Step 1A] No GPU embedding model attached — using sparse TF-IDF cosine vectors for prompt clustering...", flush=True)
     v_top = TfidfVectorizer(ngram_range=(1, 2), min_df=2, max_features=25000, sublinear_tf=True)
     emb_tr_te = v_top.fit_transform(tr_te_raw)
@@ -1592,31 +1611,39 @@ def train_modernbert_60k(stage1_samples: int = 45000, stage2_epochs: int = 5):
     crit = nn.CrossEntropyLoss(label_smoothing=0.05)
     dev = torch.device('cuda:0')
 
-    # Stage 1
+    # Stage 1 (Auto-scales batch size + gradient checkpointing for T4 15GB or L4 24GB!)
     if not (s1_dir / 'config.json').exists():
         per_c = max(400, stage1_samples // 18)
         s1 = ext_df.groupby('model', group_keys=False).apply(lambda g: g.sample(min(len(g), per_c), random_state=SEED)).sample(frac=1.0, random_state=SEED).reset_index(drop=True)
         s1_t = [typo_guard_prefix(t) + t.strip() for t in s1['text'].tolist()]
         s1_y = s1['target'].to_numpy()
-        bs = 24; n_b = (len(s1_t) + bs - 1) // bs
-        print(f"[ModernBERT Stage-1] Training on {len(s1_t)} passages ({n_b} batches)...", flush=True)
-        m1 = AutoModelForSequenceClassification.from_pretrained(model_name, num_labels=18, dtype=DTYPE).to(dev)
+        bs = 8 if VRAM_GB < 18 else 16
+        ga = 3 if VRAM_GB < 18 else 2
+        n_b = (len(s1_t) + bs - 1) // bs; tot = max(1, n_b // ga)
+        print(f"[ModernBERT Stage-1] Training on {len(s1_t)} passages (bs={bs}, ga={ga}, {n_b} batches, dtype={DTYPE})...", flush=True)
+        m1 = AutoModelForSequenceClassification.from_pretrained(model_name, num_labels=18).to(dev)
+        if hasattr(m1, 'gradient_checkpointing_enable'): m1.gradient_checkpointing_enable()
         opt = torch.optim.AdamW(m1.parameters(), lr=4e-5, weight_decay=0.01)
-        sched = get_cosine_schedule_with_warmup(opt, int(0.06 * n_b), n_b)
-        m1.train(); t0 = time.perf_counter(); rl = 0.0; nl = 0
+        sched = get_cosine_schedule_with_warmup(opt, int(0.06 * tot), tot)
+        scaler = torch.amp.GradScaler('cuda', enabled=(DTYPE == torch.float16))
+        m1.train(); opt.zero_grad(); t0 = time.perf_counter(); rl = 0.0; nl = 0
         for bi, st in enumerate(range(0, len(s1_t), bs)):
-            enc = tok(s1_t[st:st+bs], padding=True, truncation=True, max_length=320, return_tensors='pt').to(dev)
+            enc = tok(s1_t[st:st+bs], padding=True, truncation=True, max_length=288, return_tensors='pt').to(dev)
             yt = torch.tensor(s1_y[st:st+bs], dtype=torch.long, device=dev)
-            opt.zero_grad(); loss = crit(m1(**enc).logits.float(), yt); loss.backward()
-            torch.nn.utils.clip_grad_norm_(m1.parameters(), 1.0); opt.step(); sched.step()
-            rl += float(loss.item()); nl += 1
-            if (bi + 1) % 200 == 0 or (bi + 1) == n_b:
+            with torch.amp.autocast('cuda', dtype=DTYPE):
+                loss = crit(m1(**enc).logits.float(), yt) / ga
+            scaler.scale(loss).backward()
+            rl += float(loss.item() * ga); nl += 1
+            if (bi + 1) % ga == 0 or (bi + 1) == n_b:
+                scaler.unscale_(opt); torch.nn.utils.clip_grad_norm_(m1.parameters(), 1.0)
+                scaler.step(opt); scaler.update(); sched.step(); opt.zero_grad()
+            if (bi + 1) % 300 == 0 or (bi + 1) == n_b:
                 el = time.perf_counter() - t0
                 print(f"  [MB Stage-1] {bi+1}/{n_b} | loss={rl/nl:.4f} | ETA={(el/(bi+1))*(n_b-bi-1)/60:.1f}m", flush=True)
                 rl = 0.0; nl = 0
         s1_dir.mkdir(parents=True, exist_ok=True)
         m1.save_pretrained(s1_dir)
-        del m1, opt, sched; gc.collect(); torch.cuda.empty_cache()
+        del m1, opt, sched, scaler; gc.collect(); torch.cuda.empty_cache()
 
     # Stage 2 (5-Fold Host)
     for f in range(N_FOLDS):
@@ -1626,18 +1653,25 @@ def train_modernbert_60k(stage1_samples: int = 45000, stage2_epochs: int = 5):
         if (fd / 'config.json').exists() and (oof_probs[va_idx].sum(axis=1) > 0).all():
             print(f"  [ModernBERT Fold {f}] Cached (BAcc={balanced_accuracy_score(all_host_y[va_idx], oof_probs[va_idx].argmax(1)):.5f})", flush=True)
             continue
-        model = AutoModelForSequenceClassification.from_pretrained(str(s1_dir), dtype=DTYPE).to(dev)
-        bs = 16; n_b = (len(tr_idx) + bs - 1) // bs
+        model = AutoModelForSequenceClassification.from_pretrained(str(s1_dir)).to(dev)
+        if hasattr(model, 'gradient_checkpointing_enable'): model.gradient_checkpointing_enable()
+        bs = 8 if VRAM_GB < 18 else 16; ga = 2 if VRAM_GB < 18 else 1
+        n_b = (len(tr_idx) + bs - 1) // bs; tot = max(1, (n_b // ga) * stage2_epochs)
         opt = torch.optim.AdamW(model.parameters(), lr=2.5e-5, weight_decay=0.02)
-        sched = get_cosine_schedule_with_warmup(opt, int(0.10 * n_b * stage2_epochs), n_b * stage2_epochs)
+        sched = get_cosine_schedule_with_warmup(opt, int(0.10 * tot), tot)
+        scaler = torch.amp.GradScaler('cuda', enabled=(DTYPE == torch.float16))
         best_bacc = -1.0
         for ep in range(stage2_epochs):
-            model.train(); perm = tr_idx.copy(); np.random.default_rng(SEED+f*10+ep).shuffle(perm)
-            for st in range(0, len(perm), bs):
+            model.train(); perm = tr_idx.copy(); np.random.default_rng(SEED+f*10+ep).shuffle(perm); opt.zero_grad()
+            for bi, st in enumerate(range(0, len(perm), bs)):
                 idx_b = perm[st:st+bs]
-                enc = tok([all_host_texts[i] for i in idx_b], padding=True, truncation=True, max_length=320, return_tensors='pt').to(dev)
-                opt.zero_grad(); loss = crit(model(**enc).logits.float(), torch.tensor(all_host_y[idx_b], dtype=torch.long, device=dev))
-                loss.backward(); torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0); opt.step(); sched.step()
+                enc = tok([all_host_texts[i] for i in idx_b], padding=True, truncation=True, max_length=288, return_tensors='pt').to(dev)
+                with torch.amp.autocast('cuda', dtype=DTYPE):
+                    loss = crit(model(**enc).logits.float(), torch.tensor(all_host_y[idx_b], dtype=torch.long, device=dev)) / ga
+                scaler.scale(loss).backward()
+                if (bi + 1) % ga == 0 or (bi + 1) == n_b:
+                    scaler.unscale_(opt); torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    scaler.step(opt); scaler.update(); sched.step(); opt.zero_grad()
             model.eval(); vp = []
             with torch.no_grad():
                 for st in range(0, len(va_idx), 32):
@@ -1698,7 +1732,7 @@ def train_qwen25_7b(stage1_samples: int = 36000, stage2_epochs: int = 3):
     if oof_path.exists(): oof_probs = np.load(oof_path)
     s1_ckpt = WORK_DIR / 'stage1_cache' / slug; s1_ckpt.mkdir(parents=True, exist_ok=True)
     crit = nn.CrossEntropyLoss(label_smoothing=0.05)
-    bs = 8; ga = 2
+    bs = 4 if VRAM_GB < 18 else 8; ga = 4 if VRAM_GB < 18 else 2
 
     if not (s1_ckpt / 'head.pt').exists():
         per_c = max(400, stage1_samples // 18)
