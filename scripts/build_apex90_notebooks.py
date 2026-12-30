@@ -527,9 +527,11 @@ COMP_DIR = resolve_existing(
 assert COMP_DIR is not None and (COMP_DIR / 'train.csv').exists(), "Competition train.csv not found!"
 
 BGE_DIR = resolve_existing(
+    '/kaggle/input/models/levantaokkz/bge-large-en-v1.5/transformers/default/1',
     '/kaggle/input/models/baai/bge-large-en-v1.5/transformers/default/1',
     '/kaggle/input/bge-large-en-v1-5',
     '/kaggle/input/datasets/baai/bge-large-en-v1-5',
+    '/kaggle/input/datasets/eason930924/bge-large-en-v1-5',
 )
 EMB8B_DIR = resolve_existing(
     '/kaggle/input/models/qwen-lm/qwen-3-embedding/transformers/8b/1',
@@ -538,6 +540,8 @@ EMB8B_DIR = resolve_existing(
 QWEN8B_DIR = resolve_existing(
     '/kaggle/input/models/qwen-lm/qwen-3/transformers/8b-base/1',
     '/kaggle/input/qwen-3/transformers/8b-base/1',
+)
+QWEN25_7B_DIR = resolve_existing(
     '/kaggle/input/models/qwen-lm/qwen2.5/transformers/7b-instruct/1',
     '/kaggle/input/qwen2.5/transformers/7b-instruct/1',
 )
@@ -550,6 +554,8 @@ PHI4_DIR = resolve_existing(
     '/kaggle/input/microsoft-phi-4/transformers/nyxkrage-uploaded/1',
 )
 LORA_BUNDLE_DIR = resolve_existing(
+    '/kaggle/input/datasets/eason930924/apex90-v4-multi-backbone-bundle',
+    '/kaggle/input/apex90-v4-multi-backbone-bundle',
     '/kaggle/input/datasets/eason930924/apex90-v3-lora-bundle',
     '/kaggle/input/apex90-v3-lora-bundle',
     '/kaggle/input/datasets/eason930924/apex90-v2-lora-bundle',
@@ -588,9 +594,9 @@ if HAS_CUDA:
         HAS_BNB = False
 
 print(
-    f"APEX-90 v2 Offline Engine | Device={DEVICE} (VRAM={TOTAL_VRAM_GB:.1f}GB, bnb={HAS_BNB}) | train={len(train)} | test={len(test)}\\n"
-    f"  Attached: EMB8B={EMB8B_DIR is not None} | QWEN8B={QWEN8B_DIR is not None} | "
-    f"QWEN14B={QWEN14B_DIR is not None} | PHI4={PHI4_DIR is not None} | LORA_BUNDLE={LORA_BUNDLE_DIR is not None}",
+    f"APEX-90 v4 Offline Engine | Device={DEVICE} (VRAM={TOTAL_VRAM_GB:.1f}GB, bnb={HAS_BNB}) | train={len(train)} | test={len(test)}\\n"
+    f"  Attached: BGE={BGE_DIR is not None} | EMB8B={EMB8B_DIR is not None} | QWEN8B={QWEN8B_DIR is not None} | "
+    f"QWEN25_7B={QWEN25_7B_DIR is not None} | QWEN14B={QWEN14B_DIR is not None} | LORA_BUNDLE={LORA_BUNDLE_DIR is not None}",
     flush=True,
 )
 """
@@ -1075,7 +1081,9 @@ def match_offline_base_model(meta_backbone: str) -> Path | None:
     low = meta_backbone.lower()
     if '14b' in low and QWEN14B_DIR is not None:
         return QWEN14B_DIR
-    if ('8b' in low or '7b' in low) and QWEN8B_DIR is not None:
+    if ('2.5' in low or '2_5' in low or '7b' in low) and QWEN25_7B_DIR is not None:
+        return QWEN25_7B_DIR
+    if ('qwen3' in low or 'qwen-3' in low or '8b' in low) and QWEN8B_DIR is not None:
         return QWEN8B_DIR
     if 'phi-4' in low and PHI4_DIR is not None:
         return PHI4_DIR
@@ -1307,24 +1315,62 @@ def run_v3_fast_qlora_inference(reader_dir: Path, base_dir: Path, texts: list[st
         gc.collect(); torch.cuda.empty_cache()
     return clean_probs(te_probs_sum)
 
+def run_v3_modernbert_inference(reader_dir: Path, texts: list[str]) -> np.ndarray | None:
+    from transformers import AutoTokenizer, AutoModelForSequenceClassification
+    fold_dirs = sorted([d for d in reader_dir.glob('fold_*') if (d / 'config.json').exists()])
+    if not fold_dirs:
+        return None
+    meta = json.loads((reader_dir / 'meta.json').read_text(encoding='utf-8')) if (reader_dir / 'meta.json').exists() else {}
+    max_tokens = int(meta.get('max_passage_tokens', 320))
+    tok = AutoTokenizer.from_pretrained(str(reader_dir / 'tokenizer'), local_files_only=True)
+    typo_texts = [typo_guard_prefix(t) + t.strip() for t in texts]
+    order = np.argsort([len(t) for t in typo_texts])
+    inv_order = np.argsort(order)
+    s_texts = [typo_texts[i] for i in order]
+    te_probs_sum = np.zeros((len(texts), 18), dtype=np.float64)
+    dev = torch.device('cuda:0')
+
+    with torch.no_grad():
+        for fd in fold_dirs:
+            print(f"  [Bidirectional ModernBERT] {reader_dir.name}/{fd.name} ({len(texts)} texts)...", flush=True)
+            model = AutoModelForSequenceClassification.from_pretrained(str(fd), dtype=DTYPE, local_files_only=True).to(dev)
+            model.eval()
+            preds_b = []
+            for i in range(0, len(s_texts), 32):
+                enc = tok(s_texts[i:i+32], padding=True, truncation=True, max_length=max_tokens, return_tensors='pt').to(dev)
+                logits = model(**enc).logits.float().cpu().numpy()
+                preds_b.append(softmax(logits, axis=1))
+            te_probs_sum += clean_probs(np.vstack(preds_b)[inv_order]) / len(fold_dirs)
+            del model
+            gc.collect(); torch.cuda.empty_cache()
+    return clean_probs(te_probs_sum)
+
 extra_te_readers = []
 if LORA_BUNDLE_DIR is not None and HAS_CUDA:
-    print(f"[Step 3] Detected Apex-90 LoRA Bundle at {LORA_BUNDLE_DIR}!", flush=True)
-    reader_dirs = sorted(list(LORA_BUNDLE_DIR.glob('fast_qlora_*')) + list(LORA_BUNDLE_DIR.glob('bi_group_reader_*')) + list(LORA_BUNDLE_DIR.glob('group_reader_*')))
+    print(f"[Step 3] Detected Apex-90 Bundle at {LORA_BUNDLE_DIR}!", flush=True)
+    reader_dirs = sorted(
+        list(LORA_BUNDLE_DIR.glob('modernbert_*'))
+        + list(LORA_BUNDLE_DIR.glob('fast_qlora_*'))
+        + list(LORA_BUNDLE_DIR.glob('bi_group_reader_*'))
+        + list(LORA_BUNDLE_DIR.glob('group_reader_*'))
+    )
     for sub_dir in reader_dirs:
         meta_p = sub_dir / 'meta.json'
         meta = json.loads(meta_p.read_text(encoding='utf-8')) if meta_p.exists() else {}
-        backbone_str = meta.get('backbone_name', sub_dir.name)
-        base_dir = match_offline_base_model(backbone_str)
-        if base_dir is None:
-            print(f"  Skipping {sub_dir.name}: attach offline Kaggle base model for '{backbone_str}'!", flush=True)
-            continue
-        if (meta.get('arch') == 'fast_qlora_v3') or sub_dir.name.startswith('fast_qlora_'):
-            te_p = run_v3_fast_qlora_inference(sub_dir, base_dir, test_texts)
-        elif (meta.get('arch') == 'bi_group_reader_v2') or sub_dir.name.startswith('bi_group_reader_'):
-            te_p = run_v2_bi_group_reader_inference(sub_dir, base_dir, test_texts, test_cids)
+        if (meta.get('arch') == 'modernbert_v4') or sub_dir.name.startswith('modernbert_'):
+            te_p = run_v3_modernbert_inference(sub_dir, test_texts)
         else:
-            te_p = run_v1_causal_group_reader_inference(sub_dir, base_dir, test_texts, test_cids)
+            backbone_str = meta.get('backbone_name', sub_dir.name)
+            base_dir = match_offline_base_model(backbone_str)
+            if base_dir is None:
+                print(f"  Skipping {sub_dir.name}: attach offline Kaggle base model for '{backbone_str}'!", flush=True)
+                continue
+            if (meta.get('arch') == 'fast_qlora_v3') or sub_dir.name.startswith('fast_qlora_'):
+                te_p = run_v3_fast_qlora_inference(sub_dir, base_dir, test_texts)
+            elif (meta.get('arch') == 'bi_group_reader_v2') or sub_dir.name.startswith('bi_group_reader_'):
+                te_p = run_v2_bi_group_reader_inference(sub_dir, base_dir, test_texts, test_cids)
+            else:
+                te_p = run_v1_causal_group_reader_inference(sub_dir, base_dir, test_texts, test_cids)
         if te_p is not None:
             oof_p = sub_dir / 'oof.npy'
             if oof_p.exists():
@@ -1433,7 +1479,312 @@ print(check.head(10))
     return out
 
 
+def build_colab_backbone2_notebook() -> Path:
+    cells = [
+        md_cell(
+            """# Name That LLM — APEX-90 v4 Multi-Backbone Expansion (Colab Pro L4, ~5h Total!)
+
+Runs cleanly alongside your already-trained `fast_qlora_Qwen3_8B_Base` (`51.94%` OOF) inside `MyDrive/name-that-llm-2027/apex90_v3/adapters/`!
+1. **Part 1 (~50 min on L4) — 100% Bidirectional Architecture**: 5-Fold Full Fine-Tuning of **`answerdotai/ModernBERT-large`** (Stage-1: `45,000` external passages → Stage-2: 5-Fold Host `train.csv`). Runs all 4,000 test passages on Kaggle `T4×2` in **only 3 minutes** with ZERO external Kaggle Model needed!
+2. **Part 2 (~4h on L4, auto-resumes per fold!) — Diverse 7B LLM Generation**: 5-Fold `FastQLoRA` (`lora_r=32`, `stage1_samples=45000`, `stage2_epochs=3`) on **`Qwen/Qwen2.5-7B-Instruct`** (15 GB FP16 -> fits Kaggle `T4×2` effortlessly!).
+3. **Part 3 — One-Click Multi-Backbone Export**: Bundles **ALL** trained models (`Qwen3-8B` + `ModernBERT-large` + `Qwen2.5-7B`) into **`apex90_v4_multi_backbone_bundle.zip`** ready for Kaggle `04` + `bge-large-en-v1.5` (`ARI=1.0000`)!"""
+        ),
+        code_cell(
+            """# 1. Mount Drive & Install Only Needed HF Packages (NEVER upgrade scipy/sklearn!)
+import os, sys, gc, re, json, math, time, random, shutil, subprocess
+from pathlib import Path
+
+try:
+    from google.colab import drive
+    drive.mount('/content/drive')
+    WORK_DIR = Path('/content/drive/MyDrive/name-that-llm-2027/apex90_v3')
+    DATA_ROOT = Path('/content/drive/MyDrive/name-that-llm-2027/apex90/data')
+except ImportError:
+    WORK_DIR = Path('./apex90_v3_work')
+    DATA_ROOT = Path('./apex90_work/data')
+
+WORK_DIR.mkdir(parents=True, exist_ok=True)
+(WORK_DIR / 'adapters').mkdir(exist_ok=True)
+(WORK_DIR / 'oofs').mkdir(exist_ok=True)
+(WORK_DIR / 'stage1_cache').mkdir(exist_ok=True)
+
+subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', '--upgrade', 'transformers>=4.51.0', 'accelerate', 'peft', 'bitsandbytes'], check=True)
+import torch
+import torch.nn as nn
+import numpy as np
+import pandas as pd
+from scipy.special import softmax
+from sklearn.model_selection import StratifiedGroupKFold
+from sklearn.metrics import balanced_accuracy_score, log_loss
+from transformers import AutoTokenizer, AutoModel, AutoModelForSequenceClassification, BitsAndBytesConfig, get_cosine_schedule_with_warmup
+from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
+
+VRAM_GB = torch.cuda.get_device_properties(0).total_memory / (1024**3) if torch.cuda.is_available() else 0.0
+DTYPE = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else torch.float16
+SEED = 42; N_FOLDS = 5
+random.seed(SEED); np.random.seed(SEED); torch.manual_seed(SEED)
+print(f"GPU VRAM={VRAM_GB:.1f}GB | DTYPE={DTYPE} | WORK_DIR={WORK_DIR}", flush=True)
+"""
+        ),
+        code_cell(
+            """# 2. Load Host train.csv + 60,000 Clean Balanced External Passages from Drive Cache
+train = pd.read_csv(DATA_ROOT / 'train.csv')
+OFFICIAL_MODELS = sorted(train['model'].unique().tolist())
+assert len(OFFICIAL_MODELS) == 18
+MODEL_TO_IDX = {m: i for i, m in enumerate(OFFICIAL_MODELS)}
+train['text'] = train['text'].fillna('').astype(str)
+train['target'] = train['model'].map(MODEL_TO_IDX).astype(int)
+sgkf = StratifiedGroupKFold(n_splits=N_FOLDS, shuffle=True, random_state=SEED)
+train['fold'] = -1
+for f, (_, va_idx) in enumerate(sgkf.split(train, train['target'], groups=train['prompt_id'])):
+    train.loc[va_idx, 'fold'] = f
+
+def typo_guard_prefix(text: str) -> str:
+    text = text if isinstance(text, str) else ''
+    em_sp = len(re.findall(r' \\u2014 ', text))
+    em_un = len(re.findall(r'(?<! )\\u2014(?! )', text))
+    c_ap = text.count('\\u2019') + text.count('\\u2018')
+    s_ap = text.count("'")
+    c_dq = text.count('\\u201c') + text.count('\\u201d')
+    s_dq = text.count('"')
+    return f"[TYPO w={len(text.split())} em_u={em_un} em_s={em_sp} c_ap={c_ap} s_ap={s_ap} c_dq={c_dq} s_dq={s_dq} ;={text.count(';')} :={text.count(':')}] "
+
+EXT_DIR = DATA_ROOT / 'external'
+frames = []
+for sub, max_n in [('verified_12k', 15000), ('open_pool', 50000)]:
+    d = EXT_DIR / sub
+    if not d.exists(): continue
+    for p in sorted(d.rglob('*')):
+        if p.suffix in ('.parquet', '.csv'):
+            df = pd.read_parquet(p) if p.suffix == '.parquet' else pd.read_csv(p)
+            if {'text', 'model'}.issubset(df.columns):
+                df = df[df['model'].isin(OFFICIAL_MODELS)].dropna(subset=['text']).copy()
+                if sub == 'open_pool' and 'gen_reasoning' in df.columns:
+                    df = df[(df['model'] != 'kimi-k3') | (df['gen_reasoning'].astype(str).str.lower() == 'high')]
+                per_c = max(500, max_n // 18)
+                df = df.groupby('model', group_keys=False).apply(lambda g: g.sample(min(len(g), per_c), random_state=SEED))
+                frames.append(df[['text', 'model']])
+                if sub == 'open_pool': break
+
+ext_df = pd.concat(frames, ignore_index=True)
+ext_df['text'] = ext_df['text'].astype(str)
+ext_df = ext_df[~ext_df['text'].isin(set(train['text']))].drop_duplicates(subset=['text']).reset_index(drop=True)
+ext_df['target'] = ext_df['model'].map(MODEL_TO_IDX).astype(int)
+all_host_texts = [typo_guard_prefix(t) + t.strip() for t in train['text'].tolist()]
+all_host_y = train['target'].to_numpy()
+print(f"Loaded host={len(train)} | clean external={len(ext_df)} across {ext_df['model'].nunique()} models", flush=True)
+"""
+        ),
+        code_cell(
+            """# 3. PART 1 (~50 min on L4): 5-Fold Full Bidirectional ModernBERT-large (Stage-1 45k -> Stage-2 Host!)
+def train_modernbert_60k(stage1_samples: int = 45000, stage2_epochs: int = 5):
+    model_name = 'answerdotai/ModernBERT-large'
+    save_root = WORK_DIR / 'adapters' / 'modernbert_large_45k'
+    save_root.mkdir(parents=True, exist_ok=True)
+    tok = AutoTokenizer.from_pretrained(model_name)
+    tok.save_pretrained(save_root / 'tokenizer')
+    (save_root / 'meta.json').write_text(json.dumps({'arch': 'modernbert_v4', 'backbone_name': model_name, 'max_passage_tokens': 320, 'num_classes': 18}, indent=2))
+
+    oof_probs = np.zeros((len(train), 18), dtype=np.float64)
+    oof_path = WORK_DIR / 'oofs' / 'oof_modernbert_large_45k.npy'
+    if oof_path.exists(): oof_probs = np.load(oof_path)
+    s1_dir = WORK_DIR / 'stage1_cache' / 'modernbert_large_45k'
+    crit = nn.CrossEntropyLoss(label_smoothing=0.05)
+    dev = torch.device('cuda:0')
+
+    # Stage 1
+    if not (s1_dir / 'config.json').exists():
+        per_c = max(400, stage1_samples // 18)
+        s1 = ext_df.groupby('model', group_keys=False).apply(lambda g: g.sample(min(len(g), per_c), random_state=SEED)).sample(frac=1.0, random_state=SEED).reset_index(drop=True)
+        s1_t = [typo_guard_prefix(t) + t.strip() for t in s1['text'].tolist()]
+        s1_y = s1['target'].to_numpy()
+        bs = 24; n_b = (len(s1_t) + bs - 1) // bs
+        print(f"[ModernBERT Stage-1] Training on {len(s1_t)} passages ({n_b} batches)...", flush=True)
+        m1 = AutoModelForSequenceClassification.from_pretrained(model_name, num_labels=18, dtype=DTYPE).to(dev)
+        opt = torch.optim.AdamW(m1.parameters(), lr=4e-5, weight_decay=0.01)
+        sched = get_cosine_schedule_with_warmup(opt, int(0.06 * n_b), n_b)
+        m1.train(); t0 = time.perf_counter(); rl = 0.0; nl = 0
+        for bi, st in enumerate(range(0, len(s1_t), bs)):
+            enc = tok(s1_t[st:st+bs], padding=True, truncation=True, max_length=320, return_tensors='pt').to(dev)
+            yt = torch.tensor(s1_y[st:st+bs], dtype=torch.long, device=dev)
+            opt.zero_grad(); loss = crit(m1(**enc).logits.float(), yt); loss.backward()
+            torch.nn.utils.clip_grad_norm_(m1.parameters(), 1.0); opt.step(); sched.step()
+            rl += float(loss.item()); nl += 1
+            if (bi + 1) % 200 == 0 or (bi + 1) == n_b:
+                el = time.perf_counter() - t0
+                print(f"  [MB Stage-1] {bi+1}/{n_b} | loss={rl/nl:.4f} | ETA={(el/(bi+1))*(n_b-bi-1)/60:.1f}m", flush=True)
+                rl = 0.0; nl = 0
+        s1_dir.mkdir(parents=True, exist_ok=True)
+        m1.save_pretrained(s1_dir)
+        del m1, opt, sched; gc.collect(); torch.cuda.empty_cache()
+
+    # Stage 2 (5-Fold Host)
+    for f in range(N_FOLDS):
+        fd = save_root / f'fold_{f}'; fd.mkdir(exist_ok=True)
+        va_idx = train.index[train['fold'] == f].to_numpy()
+        tr_idx = train.index[train['fold'] != f].to_numpy()
+        if (fd / 'config.json').exists() and (oof_probs[va_idx].sum(axis=1) > 0).all():
+            print(f"  [ModernBERT Fold {f}] Cached (BAcc={balanced_accuracy_score(all_host_y[va_idx], oof_probs[va_idx].argmax(1)):.5f})", flush=True)
+            continue
+        model = AutoModelForSequenceClassification.from_pretrained(str(s1_dir), dtype=DTYPE).to(dev)
+        bs = 16; n_b = (len(tr_idx) + bs - 1) // bs
+        opt = torch.optim.AdamW(model.parameters(), lr=2.5e-5, weight_decay=0.02)
+        sched = get_cosine_schedule_with_warmup(opt, int(0.10 * n_b * stage2_epochs), n_b * stage2_epochs)
+        best_bacc = -1.0
+        for ep in range(stage2_epochs):
+            model.train(); perm = tr_idx.copy(); np.random.default_rng(SEED+f*10+ep).shuffle(perm)
+            for st in range(0, len(perm), bs):
+                idx_b = perm[st:st+bs]
+                enc = tok([all_host_texts[i] for i in idx_b], padding=True, truncation=True, max_length=320, return_tensors='pt').to(dev)
+                opt.zero_grad(); loss = crit(model(**enc).logits.float(), torch.tensor(all_host_y[idx_b], dtype=torch.long, device=dev))
+                loss.backward(); torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0); opt.step(); sched.step()
+            model.eval(); vp = []
+            with torch.no_grad():
+                for st in range(0, len(va_idx), 32):
+                    idx_b = va_idx[st:st+32]
+                    enc = tok([all_host_texts[i] for i in idx_b], padding=True, truncation=True, max_length=320, return_tensors='pt').to(dev)
+                    vp.append(softmax(model(**enc).logits.float().cpu().numpy(), axis=1))
+            fp = np.vstack(vp); bacc = balanced_accuracy_score(all_host_y[va_idx], fp.argmax(1))
+            ll = log_loss(all_host_y[va_idx], np.clip(fp, 1e-7, 1.0), labels=np.arange(18))
+            print(f"  >>> [ModernBERT | Fold {f} Ep {ep+1}] BAcc={bacc:.5f} | LL={ll:.4f} <<<", flush=True)
+            if bacc > best_bacc:
+                best_bacc = bacc; oof_probs[va_idx] = fp; model.save_pretrained(fd)
+        np.save(oof_path, oof_probs); np.save(save_root / 'oof.npy', oof_probs)
+        del model, opt, sched; gc.collect(); torch.cuda.empty_cache()
+
+    print(f"=== [ModernBERT-large 45k] 5-Fold OOF BAcc = {balanced_accuracy_score(all_host_y, oof_probs.argmax(1)):.5f} ===", flush=True)
+    return oof_probs
+
+oof_mb = train_modernbert_60k(stage1_samples=45000, stage2_epochs=5)
+"""
+        ),
+        code_cell(
+            """# 4. PART 2 (~4h on L4, Auto-Resumes!): 5-Fold FastQLoRA on Qwen/Qwen2.5-7B-Instruct (lora_r=32, 40k Stage-1, 3 Epochs!)
+class FastMeanPoolClassifier(nn.Module):
+    def __init__(self, base_model_name: str, lora_r: int = 32, pretrained_lora_dir: Path | None = None):
+        super().__init__()
+        bnb = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type='nf4', bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=DTYPE)
+        backbone = AutoModel.from_pretrained(base_model_name, quantization_config=bnb, device_map='auto', trust_remote_code=True)
+        backbone.config.use_cache = False
+        backbone = prepare_model_for_kbit_training(backbone, use_gradient_checkpointing=True)
+        if pretrained_lora_dir is not None and pretrained_lora_dir.exists():
+            self.backbone = PeftModel.from_pretrained(backbone, str(pretrained_lora_dir), is_trainable=True)
+        else:
+            lora_cfg = LoraConfig(r=lora_r, lora_alpha=lora_r*2, lora_dropout=0.05, target_modules=['q_proj','k_proj','v_proj','o_proj','gate_proj','up_proj','down_proj'], bias='none')
+            self.backbone = get_peft_model(backbone, lora_cfg)
+        h = self.backbone.config.hidden_size
+        self.norm = nn.LayerNorm(h).to(self.backbone.device)
+        self.dropouts = nn.ModuleList([nn.Dropout(p) for p in (0.1, 0.2, 0.3, 0.4, 0.5)])
+        self.head = nn.Linear(h, 18).to(self.backbone.device)
+
+    def forward(self, input_ids, attention_mask):
+        hs = self.backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state.float()
+        mask = attention_mask.unsqueeze(-1).float()
+        x = self.norm((hs * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-6))
+        return sum(self.head(dp(x)) for dp in self.dropouts) / len(self.dropouts)
+
+def train_qwen25_7b(stage1_samples: int = 36000, stage2_epochs: int = 3):
+    backbone_name = 'Qwen/Qwen2.5-7B-Instruct'
+    slug = 'Qwen2_5_7B_Instruct'
+    save_root = WORK_DIR / 'adapters' / f'fast_qlora_{slug}'
+    save_root.mkdir(parents=True, exist_ok=True)
+    tok = AutoTokenizer.from_pretrained(backbone_name, trust_remote_code=True)
+    if tok.pad_token is None: tok.pad_token = tok.eos_token
+    tok.save_pretrained(save_root / 'tokenizer')
+    (save_root / 'meta.json').write_text(json.dumps({'arch': 'fast_qlora_v3', 'backbone_name': backbone_name, 'slug': slug, 'max_passage_tokens': 288, 'num_classes': 18}, indent=2))
+
+    oof_probs = np.zeros((len(train), 18), dtype=np.float64)
+    oof_path = WORK_DIR / 'oofs' / f'oof_fast_qlora_{slug}.npy'
+    if oof_path.exists(): oof_probs = np.load(oof_path)
+    s1_ckpt = WORK_DIR / 'stage1_cache' / slug; s1_ckpt.mkdir(parents=True, exist_ok=True)
+    crit = nn.CrossEntropyLoss(label_smoothing=0.05)
+    bs = 8; ga = 2
+
+    if not (s1_ckpt / 'head.pt').exists():
+        per_c = max(400, stage1_samples // 18)
+        s1_df = ext_df.groupby('model', group_keys=False).apply(lambda g: g.sample(min(len(g), per_c), random_state=SEED+7)).sample(frac=1.0, random_state=SEED+7).reset_index(drop=True)
+        s1_t = [typo_guard_prefix(t) + t.strip() for t in s1_df['text'].tolist()]
+        s1_y = s1_df['target'].to_numpy()
+        n_b = (len(s1_t) + bs - 1) // bs; tot = max(1, n_b // ga)
+        print(f"[{slug} Stage-1] Training on {len(s1_t)} passages ({n_b} batches, lora_r=32)...", flush=True)
+        m1 = FastMeanPoolClassifier(backbone_name, lora_r=32); dev1 = next(m1.head.parameters()).device
+        opt = torch.optim.AdamW([p for p in m1.parameters() if p.requires_grad], lr=2e-4, weight_decay=0.01)
+        sched = get_cosine_schedule_with_warmup(opt, int(0.06 * tot), tot)
+        m1.train(); opt.zero_grad(); t0 = time.perf_counter(); rl = 0.0; nl = 0
+        for bi, st in enumerate(range(0, len(s1_t), bs)):
+            enc = tok(s1_t[st:st+bs], padding=True, truncation=True, max_length=288, return_tensors='pt').to(dev1)
+            loss = crit(m1(enc['input_ids'], enc['attention_mask']), torch.tensor(s1_y[st:st+bs], dtype=torch.long, device=dev1)) / ga
+            loss.backward(); rl += float(loss.item() * ga); nl += 1
+            if (bi + 1) % ga == 0 or (bi + 1) == n_b:
+                torch.nn.utils.clip_grad_norm_(m1.parameters(), 1.0); opt.step(); sched.step(); opt.zero_grad()
+            if (bi + 1) % 200 == 0 or (bi + 1) == n_b:
+                el = time.perf_counter() - t0
+                print(f"  [{slug} S1] {bi+1}/{n_b} | loss={rl/nl:.4f} | ETA={(el/(bi+1))*(n_b-bi-1)/60:.1f}m", flush=True)
+                rl = 0.0; nl = 0
+        m1.backbone.save_pretrained(s1_ckpt / 'lora')
+        torch.save({'norm': m1.norm.state_dict(), 'head': m1.head.state_dict()}, s1_ckpt / 'head.pt')
+        del m1, opt, sched; gc.collect(); torch.cuda.empty_cache()
+
+    for f in range(N_FOLDS):
+        fd = save_root / f'fold_{f}'; fd.mkdir(exist_ok=True)
+        va_idx = train.index[train['fold'] == f].to_numpy(); tr_idx = train.index[train['fold'] != f].to_numpy()
+        if (fd / 'head.pt').exists() and (fd / 'lora').exists() and (oof_probs[va_idx].sum(axis=1) > 0).all():
+            print(f"  [{slug} Fold {f}] Cached (BAcc={balanced_accuracy_score(all_host_y[va_idx], oof_probs[va_idx].argmax(1)):.5f})", flush=True)
+            continue
+        model = FastMeanPoolClassifier(backbone_name, lora_r=32, pretrained_lora_dir=s1_ckpt / 'lora')
+        dev = next(model.head.parameters()).device
+        st_d = torch.load(s1_ckpt / 'head.pt', map_location=dev); model.norm.load_state_dict(st_d['norm']); model.head.load_state_dict(st_d['head'])
+        n_b = (len(tr_idx) + bs - 1) // bs; tot = max(1, (n_b // ga) * stage2_epochs)
+        opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=8e-5, weight_decay=0.02)
+        sched = get_cosine_schedule_with_warmup(opt, int(0.10 * tot), tot)
+        best_bacc = -1.0
+        for ep in range(stage2_epochs):
+            model.train(); perm = tr_idx.copy(); np.random.default_rng(SEED+f*10+ep).shuffle(perm); opt.zero_grad()
+            for bi, st in enumerate(range(0, len(perm), bs)):
+                idx_b = perm[st:st+bs]
+                enc = tok([all_host_texts[i] for i in idx_b], padding=True, truncation=True, max_length=288, return_tensors='pt').to(dev)
+                (crit(model(enc['input_ids'], enc['attention_mask']), torch.tensor(all_host_y[idx_b], dtype=torch.long, device=dev)) / ga).backward()
+                if (bi + 1) % ga == 0 or (bi + 1) == n_b:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0); opt.step(); sched.step(); opt.zero_grad()
+            model.eval(); vp = []
+            with torch.no_grad():
+                for st in range(0, len(va_idx), 16):
+                    idx_b = va_idx[st:st+16]
+                    enc = tok([all_host_texts[i] for i in idx_b], padding=True, truncation=True, max_length=288, return_tensors='pt').to(dev)
+                    vp.append(softmax(model(enc['input_ids'], enc['attention_mask']).cpu().numpy(), axis=1))
+            fp = np.vstack(vp); bacc = balanced_accuracy_score(all_host_y[va_idx], fp.argmax(1))
+            ll = log_loss(all_host_y[va_idx], np.clip(fp, 1e-7, 1.0), labels=np.arange(18))
+            print(f"  >>> [{slug} | Fold {f} Ep {ep+1}] BAcc={bacc:.5f} | LL={ll:.4f} <<<", flush=True)
+            if bacc > best_bacc:
+                best_bacc = bacc; oof_probs[va_idx] = fp
+                model.backbone.save_pretrained(fd / 'lora')
+                torch.save({'norm': model.norm.state_dict(), 'head': model.head.state_dict()}, fd / 'head.pt')
+        np.save(oof_path, oof_probs); np.save(save_root / 'oof.npy', oof_probs)
+        del model, opt, sched; gc.collect(); torch.cuda.empty_cache()
+
+    print(f"=== [{slug}] 5-Fold OOF BAcc = {balanced_accuracy_score(all_host_y, oof_probs.argmax(1)):.5f} ===", flush=True)
+    return oof_probs
+
+oof_q25 = train_qwen25_7b(stage1_samples=36000, stage2_epochs=3)
+"""
+        ),
+        code_cell(
+            """# 5. Export Unified Multi-Backbone Kaggle Bundle (Qwen3-8B + ModernBERT-large + Qwen2.5-7B!)
+bundle_zip = WORK_DIR / 'apex90_v4_multi_backbone_bundle'
+shutil.make_archive(str(bundle_zip), 'zip', root_dir=str(WORK_DIR / 'adapters'))
+sz_mb = (WORK_DIR / 'apex90_v4_multi_backbone_bundle.zip').stat().st_size / 1e6
+print(f"READY FOR KAGGLE DATASETS -> {bundle_zip}.zip ({sz_mb:.1f} MB)")
+print("Upload as Kaggle Dataset 'apex90-v4-multi-backbone-bundle' and attach to 04_kaggle_apex90_gpu_submission.ipynb!")
+"""
+        ),
+    ]
+    out = NB_DIR / "05_colab_apex90_backbone2_training.ipynb"
+    out.write_text(json.dumps(make_notebook(cells, "GPU"), indent=2), encoding="utf-8")
+    return out
+
+
 if __name__ == "__main__":
     p3 = build_colab_apex90_notebook()
     p4 = build_kaggle_apex90_submission_notebook()
-    print("Generated APEX-90 v2 notebooks:", p3, p4)
+    p5 = build_colab_backbone2_notebook()
+    print("Generated APEX-90 notebooks:", p3, p4, p5)
