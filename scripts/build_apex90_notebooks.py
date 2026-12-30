@@ -879,11 +879,13 @@ n_tr, n_te = len(tr_texts), len(test_texts)
 tr_te_raw = tr_texts + test_texts
 tr_te_typo = [typo_guard_prefix(t) + t for t in tr_te_raw]
 
-# 1A. Topic Embeddings for Cluster-Blind Prompt Reconstruction (Official Last-Token Pooling + Auto-Calibrated Threshold!)
+# 1A. Topic Embeddings for Cluster-Blind Prompt Reconstruction (Official Qwen3-Embedding Instruction + Last-Token Pooling!)
 emb_topic_dense = None
 if EMB8B_DIR is not None and HAS_CUDA:
-    print(f"[Step 1A] Extracting Qwen3-Embedding-8B LAST-TOKEN vectors ({len(tr_te_raw)} host+test passages, max_len=256)...", flush=True)
-    emb_topic_dense = extract_hf_embeddings(EMB8B_DIR, tr_te_raw, tag='emb8b', multi_layer=False, pooling='last_token', batch_size=24, max_len=256)
+    emb_inst = "Instruct: Group passages that answer the same writing prompt\\nQuery: "
+    tr_te_emb = [emb_inst + t for t in tr_te_raw]
+    print(f"[Step 1A] Extracting Qwen3-Embedding-8B LAST-TOKEN vectors ({len(tr_te_emb)} host+test passages, max_len=272)...", flush=True)
+    emb_topic_dense = extract_hf_embeddings(EMB8B_DIR, tr_te_emb, tag='emb8b', multi_layer=False, pooling='last_token', batch_size=24, max_len=272)
     emb_topic_tr = emb_topic_dense[:n_tr]
     emb_topic_te = emb_topic_dense[n_tr:]
 else:
@@ -902,15 +904,18 @@ print(
     flush=True,
 )
 
-# 1B. Multi-Layer LLM Authorship Hidden States (Host+Test ONLY -> ~45 min Commit / ~110 min Submit!)
+# 1B. Multi-Layer Frozen LLM Hidden States (Auto-skipped when fine-tuned LoRA Bundle is attached -> saves 2.2h for 5-fold LoRA!)
 llm_embs = {}
-for tag, mdir in [('qwen8b', QWEN8B_DIR), ('qwen14b', QWEN14B_DIR)]:
-    if mdir is not None and HAS_CUDA:
-        if tag == 'qwen14b' and (not HAS_BNB) and TOTAL_VRAM_GB < 36.0:
-            print(f"[Step 1B] Skipping {tag} dense extraction on {TOTAL_VRAM_GB:.1f}GB without bitsandbytes (keeping fast Qwen3-8B!).", flush=True)
-            continue
-        print(f"[Step 1B] Extracting multi-layer hidden states from {tag} ({len(tr_te_typo)} host+test passages, max_len=300)...", flush=True)
-        llm_embs[tag] = extract_hf_embeddings(mdir, tr_te_typo, tag=tag, multi_layer=True, pooling='mean', batch_size=16, max_len=300)
+if LORA_BUNDLE_DIR is not None and HAS_CUDA:
+    print("[Step 1B] Fine-tuned LoRA bundle detected — skipping redundant frozen Qwen3-8B extraction (saves 2.2h on hidden Submit!).", flush=True)
+else:
+    for tag, mdir in [('qwen8b', QWEN8B_DIR), ('qwen14b', QWEN14B_DIR)]:
+        if mdir is not None and HAS_CUDA:
+            if tag == 'qwen14b' and (not HAS_BNB) and TOTAL_VRAM_GB < 36.0:
+                print(f"[Step 1B] Skipping {tag} dense extraction on {TOTAL_VRAM_GB:.1f}GB without bitsandbytes (keeping fast Qwen3-8B!).", flush=True)
+                continue
+            print(f"[Step 1B] Extracting multi-layer hidden states from {tag} ({len(tr_te_typo)} host+test passages, max_len=300)...", flush=True)
+            llm_embs[tag] = extract_hf_embeddings(mdir, tr_te_typo, tag=tag, multi_layer=True, pooling='mean', batch_size=16, max_len=300)
 """
         ),
         code_cell(
@@ -1242,12 +1247,19 @@ def run_v3_fast_qlora_inference(reader_dir: Path, base_dir: Path, texts: list[st
             head = nn.Linear(model.config.hidden_size, 18).to(dev); head.load_state_dict(st_d['head']); head.eval()
 
             preds_b = []
-            for i in range(0, len(s_texts), 16):
+            t_f = time.perf_counter()
+            log_ev = max(1, (len(s_texts) // 16) // 4)
+            for bi, i in enumerate(range(0, len(s_texts), 16)):
                 enc = tok(s_texts[i:i+16], padding=True, truncation=True, max_length=max_tokens, return_tensors='pt').to(dev)
                 hs = model(input_ids=enc['input_ids'], attention_mask=enc['attention_mask'], use_cache=False).last_hidden_state.float()
                 mask = enc['attention_mask'].unsqueeze(-1).float()
                 pooled = (hs * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-6)
                 preds_b.append(softmax(head(norm(pooled)).cpu().numpy(), axis=1))
+                if (bi + 1) % log_ev == 0 or (i + 16) >= len(s_texts):
+                    done = min(len(s_texts), i + 16)
+                    el = time.perf_counter() - t_f
+                    eta_m = (el / done) * (len(s_texts) - done) / 60.0
+                    print(f"    [{fd.name}] {done}/{len(s_texts)} | elapsed={el/60:.1f}m | ETA={eta_m:.1f}m", flush=True)
             fold_p = np.vstack(preds_b)[inv_order]
             te_probs_sum += clean_probs(fold_p) / len(fold_dirs)
             del model, base, norm, head
