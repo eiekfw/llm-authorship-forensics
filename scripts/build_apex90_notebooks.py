@@ -554,6 +554,8 @@ PHI4_DIR = resolve_existing(
     '/kaggle/input/microsoft-phi-4/transformers/nyxkrage-uploaded/1',
 )
 LORA_BUNDLE_DIR = resolve_existing(
+    '/kaggle/input/datasets/eason930924/apex90-v5-specialist-bundle',
+    '/kaggle/input/apex90-v5-specialist-bundle',
     '/kaggle/input/datasets/eason930924/apex90-v4-multi-backbone-bundle',
     '/kaggle/input/apex90-v4-multi-backbone-bundle',
     '/kaggle/input/datasets/eason930924/apex90-v3-lora-bundle',
@@ -594,7 +596,7 @@ if HAS_CUDA:
         HAS_BNB = False
 
 print(
-    f"APEX-90 v4 Offline Engine | Device={DEVICE} (VRAM={TOTAL_VRAM_GB:.1f}GB, bnb={HAS_BNB}) | train={len(train)} | test={len(test)}\\n"
+    f"APEX-90 v5 Offline Engine | Device={DEVICE} (VRAM={TOTAL_VRAM_GB:.1f}GB, bnb={HAS_BNB}) | train={len(train)} | test={len(test)}\\n"
     f"  Attached: BGE={BGE_DIR is not None} | EMB8B={EMB8B_DIR is not None} | QWEN8B={QWEN8B_DIR is not None} | "
     f"QWEN25_7B={QWEN25_7B_DIR is not None} | QWEN14B={QWEN14B_DIR is not None} | LORA_BUNDLE={LORA_BUNDLE_DIR is not None}",
     flush=True,
@@ -1392,18 +1394,48 @@ def run_v3_modernbert_inference(reader_dir: Path, texts: list[str]) -> np.ndarra
     return clean_probs(te_probs_sum)
 
 extra_te_readers = []
+specialist_dirs = []
 if LORA_BUNDLE_DIR is not None and HAS_CUDA:
     print(f"[Step 3] Detected Apex-90 Bundle at {LORA_BUNDLE_DIR}!", flush=True)
-    reader_dirs = sorted(
+    raw_reader_dirs = sorted(
         list(LORA_BUNDLE_DIR.glob('modernbert_*'))
         + list(LORA_BUNDLE_DIR.glob('fast_qlora_*'))
         + list(LORA_BUNDLE_DIR.glob('bi_group_reader_*'))
         + list(LORA_BUNDLE_DIR.glob('group_reader_*'))
     )
+    specialist_dirs = sorted(list(LORA_BUNDLE_DIR.glob('spec_*')))
+
+    # Deduplicate full-18-class fast_qlora_* models sharing the same base model (keep highest OOF only -> never waste 2.5h!)
+    best_per_base = {}
+    reader_dirs = []
+    for sub_dir in raw_reader_dirs:
+        if sub_dir.name.startswith('fast_qlora_'):
+            meta_p = sub_dir / 'meta.json'
+            meta = json.loads(meta_p.read_text(encoding='utf-8')) if meta_p.exists() else {}
+            bdir = match_offline_base_model(meta.get('backbone_name', sub_dir.name))
+            if bdir is None:
+                print(f"  Skipping {sub_dir.name}: attach offline Kaggle base model for '{meta.get('backbone_name', sub_dir.name)}'!", flush=True)
+                continue
+            sc = 0.0
+            oof_p = sub_dir / 'oof.npy'
+            if oof_p.exists():
+                arr = np.load(oof_p)
+                if arr.shape == (n_tr, 18) and (arr.sum(axis=1) > 0).all():
+                    sc = float(balanced_accuracy_score(y_host, arr.argmax(1)))
+            if str(bdir) not in best_per_base or sc > best_per_base[str(bdir)][0]:
+                if str(bdir) in best_per_base:
+                    print(f"  Superseding older {best_per_base[str(bdir)][1].name} ({best_per_base[str(bdir)][0]:.4f}) with stronger {sub_dir.name} ({sc:.4f})!", flush=True)
+                best_per_base[str(bdir)] = (sc, sub_dir)
+            else:
+                print(f"  Skipping superseded {sub_dir.name} ({sc:.4f} < {best_per_base[str(bdir)][1].name} {best_per_base[str(bdir)][0]:.4f}).", flush=True)
+        else:
+            reader_dirs.append(sub_dir)
+    reader_dirs.extend([pair[1] for pair in sorted(best_per_base.values(), key=lambda x: x[1].name)])
+
     # Count how many large 7B-8B LoRA backbones are matched so we stay well below Kaggle's 9h Submit budget!
-    matched_llms = [d for d in reader_dirs if d.name.startswith('fast_qlora_') and match_offline_base_model(json.loads((d / 'meta.json').read_text(encoding='utf-8')).get('backbone_name', d.name) if (d / 'meta.json').exists() else d.name) is not None]
+    matched_llms = [d for d in reader_dirs if d.name.startswith('fast_qlora_')]
     MAX_FOLDS_PER_LLM = 3 if len(matched_llms) >= 2 else 5
-    print(f"  Matched {len(matched_llms)} large LoRA backbone(s) -> MAX_FOLDS_PER_LLM={MAX_FOLDS_PER_LLM} (guarantees <= 5.5h hidden Submit!)", flush=True)
+    print(f"  Matched {len(matched_llms)} large LoRA backbone(s) + {len(specialist_dirs)} Hard-Clique Specialist(s) -> MAX_FOLDS_PER_LLM={MAX_FOLDS_PER_LLM} (guarantees <= 6.0h hidden Submit!)", flush=True)
     for sub_dir in reader_dirs:
         oof_chk_p = sub_dir / 'oof.npy'
         if oof_chk_p.exists():
@@ -1493,6 +1525,222 @@ if extra_te_readers:
     r_avg = sum(p for _, p in extra_te_readers) / len(extra_te_readers)
     ens_te = clean_probs(0.65 * r_avg + 0.35 * ens_te)
 
+# Step 4B: APEX-90 v5 Hard-Clique Specialists (Nested-OOF Conditional Blending + Selective ~15-Min GPU Inference!)
+def apply_clique_blend(base_probs: np.ndarray, spec_probs: np.ndarray, clique_idxs: list[int], alpha: float, temp: float, mass_thr: float = 0.18) -> np.ndarray:
+    out = base_probs.copy()
+    G = np.asarray(clique_idxs, dtype=int)
+    mass = out[:, G].sum(axis=1)
+    sel = mass >= mass_thr
+    if not np.any(sel) or alpha <= 0.0:
+        return out
+    p_base_cond = out[sel][:, G] / np.clip(mass[sel, None], 1e-12, None)
+    p_sp = np.clip(np.nan_to_num(spec_probs[sel], nan=1.0 / len(G)), 1e-7, 1.0)
+    p_sp = p_sp / p_sp.sum(axis=1, keepdims=True)
+    p_sp_cal = softmax(np.log(p_sp) / max(0.15, float(temp)), axis=1)
+    p_cond_new = (1.0 - alpha) * p_base_cond + alpha * p_sp_cal
+    out[np.ix_(sel, G)] = mass[sel, None] * p_cond_new
+    return clean_probs(out)
+
+def fit_clique_alpha_temp(base_p: np.ndarray, spec_p: np.ndarray, y_true: np.ndarray, clique_idxs: list[int], mass_thr: float = 0.18) -> tuple[float, float]:
+    G = np.asarray(clique_idxs, dtype=int)
+    sel = base_p[:, G].sum(axis=1) >= mass_thr
+    if sel.sum() < 20:
+        return 0.0, 1.0
+    bp_s, sp_s, yt_s = base_p[sel], spec_p[sel], y_true[sel]
+    best_ll, best_a, best_t = float(log_loss(yt_s, clean_probs(bp_s), labels=np.arange(18))), 0.0, 1.0
+    for a in (0.10, 0.25, 0.40, 0.55, 0.70, 0.85):
+        for t in (0.6, 0.9, 1.2, 1.7, 2.5):
+            cand = apply_clique_blend(bp_s, sp_s, clique_idxs, a, t, mass_thr=0.0)
+            ll = float(log_loss(yt_s, cand, labels=np.arange(18)))
+            if ll < best_ll:
+                best_ll, best_a, best_t = ll, a, t
+    if best_a > 0.0:
+        def obj(x):
+            a_ = float(np.clip(x[0], 0.0, 0.92))
+            t_ = float(np.clip(x[1], 0.35, 3.5))
+            return float(log_loss(yt_s, apply_clique_blend(bp_s, sp_s, clique_idxs, a_, t_, mass_thr=0.0), labels=np.arange(18)))
+        res = minimize(obj, [best_a, best_t], method='Nelder-Mead', options={'maxiter': 80})
+        a_opt, t_opt = float(np.clip(res.x[0], 0.0, 0.92)), float(np.clip(res.x[1], 0.35, 3.5))
+        if obj([a_opt, t_opt]) < best_ll:
+            best_a, best_t = a_opt, t_opt
+    return best_a, best_t
+
+def run_v5_clique_specialists_selective(spec_tasks: list[dict], texts: list[str], max_folds: int = 3) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    # Groups accepted specialists by offline base model -> loads Qwen3-8B ONCE and runs ONLY on high-mass rows (~15m total!)
+    patch_peft_torchao()
+    from transformers import AutoTokenizer, AutoModel, BitsAndBytesConfig
+    from peft import PeftModel
+
+    results = {}
+    by_base = {}
+    for task in spec_tasks:
+        by_base.setdefault(str(task['base_dir']), []).append(task)
+
+    typo_all = [typo_guard_prefix(t) + t.strip() for t in texts]
+    with torch.inference_mode():
+        for bdir_str, tasks in by_base.items():
+            print(f"  [v5 Specialists] Loading shared base ONCE from {bdir_str} for {len(tasks)} Hard-Clique Specialist(s)...", flush=True)
+            if HAS_BNB:
+                bnb = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type='nf4', bnb_4bit_compute_dtype=DTYPE)
+                base = AutoModel.from_pretrained(bdir_str, quantization_config=bnb, device_map='auto', local_files_only=True, trust_remote_code=True)
+            else:
+                base = AutoModel.from_pretrained(bdir_str, dtype=DTYPE, device_map='auto', local_files_only=True, trust_remote_code=True)
+            if hasattr(base, 'config'): base.config.use_cache = False
+
+            # Attach all selected fold adapters across all specialists sharing this base model!
+            peft_model = None
+            adapter_map = {}
+            for task in tasks:
+                sdir = task['spec_dir']
+                K = task['num_classes']
+                c_idxs = task['clique_global_idxs']
+                g2l = {g: i for i, g in enumerate(c_idxs)}
+                fold_dirs = sorted([d for d in sdir.glob('fold_*') if (d / 'lora').exists() and (d / 'head.pt').exists()])
+                oof_arr = task['oof']
+                if len(fold_dirs) > max_folds:
+                    in_clq = np.isin(y_host, c_idxs)
+                    scored = []
+                    for fd in fold_dirs:
+                        fi = int(fd.name.split('_')[-1])
+                        m = (folds == fi) & in_clq
+                        y_l = np.array([g2l[int(v)] for v in y_host[m]])
+                        sc = float(balanced_accuracy_score(y_l, oof_arr[m].argmax(1))) if m.any() else 0.0
+                        scored.append((sc, fd))
+                    scored.sort(key=lambda x: x[0], reverse=True)
+                    fold_dirs = [fd for _, fd in scored[:max_folds]]
+                anames = []
+                for fd in fold_dirs:
+                    aname = f"{sdir.name}__{fd.name}"
+                    if peft_model is None:
+                        peft_model = PeftModel.from_pretrained(base, str(fd / 'lora'), adapter_name=aname, is_trainable=False)
+                    else:
+                        peft_model.load_adapter(str(fd / 'lora'), adapter_name=aname)
+                    anames.append((aname, fd))
+                adapter_map[sdir.name] = anames
+
+            if peft_model is None:
+                del base; gc.collect(); torch.cuda.empty_cache()
+                continue
+            peft_model.eval(); dev = next(peft_model.parameters()).device
+
+            for task in tasks:
+                sdir = task['spec_dir']; K = task['num_classes']
+                sel_idx = task['sel_idx']
+                if len(sel_idx) == 0:
+                    results[sdir.name] = (sel_idx, np.zeros((0, K), dtype=np.float64))
+                    continue
+                max_tok = min(256, int(task['meta'].get('max_passage_tokens', 256)))
+                tok = AutoTokenizer.from_pretrained(str(sdir / 'tokenizer'), local_files_only=True, trust_remote_code=True)
+                if tok.pad_token is None: tok.pad_token = tok.eos_token
+                sel_texts = [typo_all[i] for i in sel_idx]
+                order = np.argsort([len(t) for t in sel_texts])
+                inv_order = np.argsort(order)
+                s_texts = [sel_texts[i] for i in order]
+                anames = adapter_map[sdir.name]
+                sp_sum = np.zeros((len(sel_idx), K), dtype=np.float64)
+                for aname, fd in anames:
+                    peft_model.set_adapter(aname)
+                    merged_ok = False
+                    if not HAS_BNB:
+                        try:
+                            peft_model.merge_adapter(); merged_ok = True
+                        except Exception:
+                            merged_ok = False
+                    st_d = torch.load(fd / 'head.pt', map_location=dev)
+                    norm = nn.LayerNorm(peft_model.config.hidden_size).to(dev); norm.load_state_dict(st_d['norm']); norm.eval()
+                    head = nn.Linear(peft_model.config.hidden_size, K).to(dev); head.load_state_dict(st_d['head']); head.eval()
+                    preds_b = []
+                    for i in range(0, len(s_texts), 32):
+                        enc = tok(s_texts[i:i+32], padding=True, truncation=True, max_length=max_tok, return_tensors='pt').to(dev)
+                        hs = peft_model(input_ids=enc['input_ids'], attention_mask=enc['attention_mask'], use_cache=False).last_hidden_state.float()
+                        mask = enc['attention_mask'].unsqueeze(-1).float()
+                        pooled = (hs * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-6)
+                        preds_b.append(softmax(head(norm(pooled)).cpu().numpy(), axis=1))
+                    if merged_ok:
+                        try:
+                            peft_model.unmerge_adapter()
+                        except Exception:
+                            pass
+                    sp_p = np.vstack(preds_b)[inv_order]
+                    sp_sum += sp_p / len(anames)
+                    del norm, head
+                    if HAS_CUDA: torch.cuda.empty_cache()
+                results[sdir.name] = (sel_idx, sp_sum)
+                print(f"    [{sdir.name}] Selective inference complete on {len(sel_idx)}/{len(texts)} high-mass rows ({len(anames)} folds)!", flush=True)
+
+            del peft_model, base
+            gc.collect(); torch.cuda.empty_cache()
+    return results
+
+if specialist_dirs and HAS_CUDA:
+    print(f"\\n[Step 4B] Evaluating {len(specialist_dirs)} APEX-90 v5 Hard-Clique Specialist(s) via Leak-Free Nested-OOF...", flush=True)
+    accepted_specs = []
+    MASS_THR = 0.18
+    for sdir in specialist_dirs:
+        meta_p = sdir / 'meta.json'; oof_p = sdir / 'oof.npy'
+        if not (meta_p.exists() and oof_p.exists()):
+            continue
+        meta = json.loads(meta_p.read_text(encoding='utf-8'))
+        if meta.get('arch') != 'clique_specialist_v5':
+            continue
+        c_idxs = [int(i) for i in meta['clique_global_idxs']]
+        K = int(meta.get('num_classes', len(c_idxs)))
+        bdir = match_offline_base_model(meta.get('backbone_name', 'Qwen/Qwen3-8B-Base'))
+        if bdir is None:
+            print(f"  Skipping {sdir.name}: offline base model not attached.", flush=True)
+            continue
+        sp_oof = np.load(oof_p)
+        if sp_oof.shape != (n_tr, K) or not (sp_oof.sum(axis=1) > 0).all():
+            print(f"  Skipping {sdir.name}: incomplete OOF shape {sp_oof.shape}.", flush=True)
+            continue
+
+        cur_ll = float(log_loss(y_host, clean_probs(ens_oof), labels=np.arange(18)))
+        cur_bacc = float(balanced_accuracy_score(y_host, ens_oof.argmax(1)))
+        cand_oof = ens_oof.copy()
+        alphas, temps = [], []
+        for f in range(N_FOLDS):
+            tr_m, va_m = (folds != f), (folds == f)
+            af, tf = fit_clique_alpha_temp(ens_oof[tr_m], sp_oof[tr_m], y_host[tr_m], c_idxs, mass_thr=MASS_THR)
+            alphas.append(af); temps.append(tf)
+            cand_oof[va_m] = apply_clique_blend(ens_oof[va_m], sp_oof[va_m], c_idxs, af, tf, mass_thr=MASS_THR)
+
+        cand_ll = float(log_loss(y_host, clean_probs(cand_oof), labels=np.arange(18)))
+        cand_bacc = float(balanced_accuracy_score(y_host, cand_oof.argmax(1)))
+        avg_a, avg_t = float(np.mean(alphas)), float(np.mean(temps))
+        in_c = np.isin(y_host, c_idxs)
+        rec_before = float((ens_oof[in_c].argmax(1) == y_host[in_c]).mean())
+        rec_after = float((cand_oof[in_c].argmax(1) == y_host[in_c]).mean())
+
+        if avg_a >= 0.03 and (cand_ll < cur_ll - 1e-4 or cand_bacc > cur_bacc + 1e-4):
+            ens_oof = cand_oof
+            # On small dry-run test (<=20 rows), run on all rows to verify LoRA weights end-to-end; on hidden 4k test, selective only!
+            sel_idx = np.arange(n_te) if n_te <= 20 else np.where(ens_te[:, c_idxs].sum(axis=1) >= MASS_THR)[0]
+            accepted_specs.append({
+                'spec_dir': sdir, 'base_dir': bdir, 'meta': meta, 'oof': sp_oof,
+                'clique_global_idxs': c_idxs, 'num_classes': K,
+                'alpha': avg_a, 'temp': avg_t, 'sel_idx': sel_idx,
+            })
+            print(
+                f"  [ACCEPT {sdir.name}] alpha={avg_a:.3f} T={avg_t:.2f} | Clique Recall {rec_before:.4f} -> {rec_after:.4f} ({(rec_after-rec_before)*100:+.2f} pp) | "
+                f"Overall OOF BAcc {cur_bacc:.5f} -> {cand_bacc:.5f} (LL {cur_ll:.4f} -> {cand_ll:.4f})",
+                flush=True,
+            )
+        else:
+            print(
+                f"  [REJECT {sdir.name}] alpha={avg_a:.3f} | OOF BAcc {cur_bacc:.5f} -> {cand_bacc:.5f} (LL {cur_ll:.4f} -> {cand_ll:.4f}) — skipped safely.",
+                flush=True,
+            )
+
+    if accepted_specs:
+        spec_te_map = run_v5_clique_specialists_selective(accepted_specs, test_texts, max_folds=3)
+        for task in accepted_specs:
+            sname = task['spec_dir'].name
+            sel_idx, sp_sel = spec_te_map[sname]
+            if len(sel_idx) > 0:
+                sp_full = np.full((n_te, task['num_classes']), 1.0 / task['num_classes'], dtype=np.float64)
+                sp_full[sel_idx] = sp_sel
+                ens_te = apply_clique_blend(ens_te, sp_full, task['clique_global_idxs'], task['alpha'], task['temp'], mass_thr=MASS_THR)
+
 raw_oof_bacc = balanced_accuracy_score(y_host, ens_oof.argmax(1))
 raw_oof_ll = log_loss(y_host, clean_probs(ens_oof), labels=np.arange(18))
 hung_oof_preds = np.zeros_like(y_host)
@@ -1501,7 +1749,7 @@ for f in range(N_FOLDS):
     hung_oof_preds[va_m] = solve_within_cluster_hungarian(ens_oof[va_m], val_cids_by_fold[f], min_size=3)
 hung_oof_bacc = balanced_accuracy_score(y_host, hung_oof_preds)
 print(
-    f"[APEX-90 v2 Ensemble ({len(keys)} calibrated tracks)] "
+    f"[APEX-90 v5 Ensemble ({len(keys)} base tracks + {len(accepted_specs) if (specialist_dirs and HAS_CUDA) else 0} specialists)] "
     f"Raw OOF BAcc = {raw_oof_bacc:.5f} (LL={raw_oof_ll:.4f}) -> + Cluster-Blind Rectangular Hungarian = {hung_oof_bacc:.5f} "
     f"(Delta = {(hung_oof_bacc-raw_oof_bacc)*100:+.2f} pp)",
     flush=True,
