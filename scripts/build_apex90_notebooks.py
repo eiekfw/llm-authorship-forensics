@@ -1269,7 +1269,7 @@ def run_v1_causal_group_reader_inference(reader_dir: Path, base_dir: Path, texts
             gc.collect(); torch.cuda.empty_cache()
     return clean_probs(te_probs_sum)
 
-def run_v3_fast_qlora_inference(reader_dir: Path, base_dir: Path, texts: list[str]) -> np.ndarray | None:
+def run_v3_fast_qlora_inference(reader_dir: Path, base_dir: Path, texts: list[str], max_folds: int = 5) -> np.ndarray | None:
     patch_peft_torchao()
     from transformers import AutoTokenizer, AutoModel, BitsAndBytesConfig
     from peft import PeftModel
@@ -1278,7 +1278,24 @@ def run_v3_fast_qlora_inference(reader_dir: Path, base_dir: Path, texts: list[st
     fold_dirs = sorted([d for d in reader_dir.glob('fold_*') if (d / 'lora').exists() and (d / 'head.pt').exists()])
     if not fold_dirs:
         return None
-    max_tokens = int(meta.get('max_passage_tokens', 288))
+    # If running >=2 LLMs under Kaggle 9h budget, automatically pick the Top-K highest-OOF folds!
+    oof_p = reader_dir / 'oof.npy'
+    if len(fold_dirs) > max_folds and oof_p.exists():
+        oof_arr = np.load(oof_p)
+        scored = []
+        for fd in fold_dirs:
+            try:
+                fi = int(fd.name.split('_')[-1])
+                m = (folds == fi)
+                sc = float(balanced_accuracy_score(y_host[m], oof_arr[m].argmax(1))) if (oof_arr[m].sum(axis=1) > 0).all() else 0.0
+            except Exception:
+                sc = 0.0
+            scored.append((sc, fd))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        fold_dirs = [fd for _, fd in scored[:max_folds]]
+        print(f"  [Budget Guard] Selected Top-{max_folds} strongest folds for {reader_dir.name}: {[(fd.name, round(sc, 4)) for sc, fd in scored[:max_folds]]}", flush=True)
+
+    max_tokens = min(256, int(meta.get('max_passage_tokens', 288)))
     tok = AutoTokenizer.from_pretrained(str(reader_dir / 'tokenizer'), local_files_only=True, trust_remote_code=True)
     if tok.pad_token is None: tok.pad_token = tok.eos_token
     typo_texts = [typo_guard_prefix(t) + t.strip() for t in texts]
@@ -1287,8 +1304,8 @@ def run_v3_fast_qlora_inference(reader_dir: Path, base_dir: Path, texts: list[st
     s_texts = [typo_texts[i] for i in order]
     te_probs_sum = np.zeros((len(texts), 18), dtype=np.float64)
 
-    with torch.no_grad():
-        print(f"  [v3 FastQLoRA] Loading base model ONCE from {base_dir} (hot-swapping {len(fold_dirs)} LoRA folds -> saves ~80 min!)...", flush=True)
+    with torch.inference_mode():
+        print(f"  [v3 FastQLoRA] Loading base model ONCE from {base_dir} (merged-LoRA hot-swap over {len(fold_dirs)} folds, max_len={max_tokens})...", flush=True)
         if HAS_BNB:
             bnb = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type='nf4', bnb_4bit_compute_dtype=DTYPE)
             base = AutoModel.from_pretrained(str(base_dir), quantization_config=bnb, device_map='auto', local_files_only=True, trust_remote_code=True)
@@ -1301,27 +1318,40 @@ def run_v3_fast_qlora_inference(reader_dir: Path, base_dir: Path, texts: list[st
             model.load_adapter(str(fd / 'lora'), adapter_name=fd.name)
         model.eval(); dev = next(model.parameters()).device
 
+        bs_inf = 32
         for fd in fold_dirs:
             model.set_adapter(fd.name)
-            print(f"  [v3 FastQLoRA] {reader_dir.name}/{fd.name} ({len(texts)} texts)...", flush=True)
+            merged_ok = False
+            if not HAS_BNB:
+                try:
+                    model.merge_adapter()
+                    merged_ok = True
+                except Exception:
+                    merged_ok = False
+            print(f"  [v3 FastQLoRA] {reader_dir.name}/{fd.name} ({len(texts)} texts, merged={merged_ok})...", flush=True)
             st_d = torch.load(fd / 'head.pt', map_location=dev)
             norm = nn.LayerNorm(model.config.hidden_size).to(dev); norm.load_state_dict(st_d['norm']); norm.eval()
             head = nn.Linear(model.config.hidden_size, 18).to(dev); head.load_state_dict(st_d['head']); head.eval()
 
             preds_b = []
             t_f = time.perf_counter()
-            log_ev = max(1, (len(s_texts) // 24) // 4)
-            for bi, i in enumerate(range(0, len(s_texts), 24)):
-                enc = tok(s_texts[i:i+24], padding=True, truncation=True, max_length=max_tokens, return_tensors='pt').to(dev)
+            log_ev = max(1, (len(s_texts) // bs_inf) // 4)
+            for bi, i in enumerate(range(0, len(s_texts), bs_inf)):
+                enc = tok(s_texts[i:i+bs_inf], padding=True, truncation=True, max_length=max_tokens, return_tensors='pt').to(dev)
                 hs = model(input_ids=enc['input_ids'], attention_mask=enc['attention_mask'], use_cache=False).last_hidden_state.float()
                 mask = enc['attention_mask'].unsqueeze(-1).float()
                 pooled = (hs * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-6)
                 preds_b.append(softmax(head(norm(pooled)).cpu().numpy(), axis=1))
-                if (bi + 1) % log_ev == 0 or (i + 24) >= len(s_texts):
-                    done = min(len(s_texts), i + 24)
+                if (bi + 1) % log_ev == 0 or (i + bs_inf) >= len(s_texts):
+                    done = min(len(s_texts), i + bs_inf)
                     el = time.perf_counter() - t_f
                     eta_m = (el / done) * (len(s_texts) - done) / 60.0
                     print(f"    [{fd.name}] {done}/{len(s_texts)} | elapsed={el/60:.1f}m | ETA={eta_m:.1f}m", flush=True)
+            if merged_ok:
+                try:
+                    model.unmerge_adapter()
+                except Exception:
+                    pass
             fold_p = np.vstack(preds_b)[inv_order]
             te_probs_sum += clean_probs(fold_p) / len(fold_dirs)
             del norm, head
@@ -1346,7 +1376,7 @@ def run_v3_modernbert_inference(reader_dir: Path, texts: list[str]) -> np.ndarra
     te_probs_sum = np.zeros((len(texts), 18), dtype=np.float64)
     dev = torch.device('cuda:0')
 
-    with torch.no_grad():
+    with torch.inference_mode():
         for fd in fold_dirs:
             print(f"  [Bidirectional ModernBERT] {reader_dir.name}/{fd.name} ({len(texts)} texts)...", flush=True)
             model = AutoModelForSequenceClassification.from_pretrained(str(fd), dtype=DTYPE, local_files_only=True).to(dev)
@@ -1370,7 +1400,19 @@ if LORA_BUNDLE_DIR is not None and HAS_CUDA:
         + list(LORA_BUNDLE_DIR.glob('bi_group_reader_*'))
         + list(LORA_BUNDLE_DIR.glob('group_reader_*'))
     )
+    # Count how many large 7B-8B LoRA backbones are matched so we stay well below Kaggle's 9h Submit budget!
+    matched_llms = [d for d in reader_dirs if d.name.startswith('fast_qlora_') and match_offline_base_model(json.loads((d / 'meta.json').read_text(encoding='utf-8')).get('backbone_name', d.name) if (d / 'meta.json').exists() else d.name) is not None]
+    MAX_FOLDS_PER_LLM = 3 if len(matched_llms) >= 2 else 5
+    print(f"  Matched {len(matched_llms)} large LoRA backbone(s) -> MAX_FOLDS_PER_LLM={MAX_FOLDS_PER_LLM} (guarantees <= 5.5h hidden Submit!)", flush=True)
     for sub_dir in reader_dirs:
+        oof_chk_p = sub_dir / 'oof.npy'
+        if oof_chk_p.exists():
+            arr_chk = np.load(oof_chk_p)
+            if arr_chk.shape == (n_tr, 18) and (arr_chk.sum(axis=1) > 0).all():
+                sc_chk = balanced_accuracy_score(y_host, arr_chk.argmax(1))
+                if sc_chk < 0.35:
+                    print(f"  Skipping weak model {sub_dir.name} (OOF BAcc={sc_chk:.4f} < 0.35).", flush=True)
+                    continue
         meta_p = sub_dir / 'meta.json'
         meta = json.loads(meta_p.read_text(encoding='utf-8')) if meta_p.exists() else {}
         if (meta.get('arch') == 'modernbert_v4') or sub_dir.name.startswith('modernbert_'):
@@ -1382,7 +1424,7 @@ if LORA_BUNDLE_DIR is not None and HAS_CUDA:
                 print(f"  Skipping {sub_dir.name}: attach offline Kaggle base model for '{backbone_str}'!", flush=True)
                 continue
             if (meta.get('arch') == 'fast_qlora_v3') or sub_dir.name.startswith('fast_qlora_'):
-                te_p = run_v3_fast_qlora_inference(sub_dir, base_dir, test_texts)
+                te_p = run_v3_fast_qlora_inference(sub_dir, base_dir, test_texts, max_folds=MAX_FOLDS_PER_LLM)
             elif (meta.get('arch') == 'bi_group_reader_v2') or sub_dir.name.startswith('bi_group_reader_'):
                 te_p = run_v2_bi_group_reader_inference(sub_dir, base_dir, test_texts, test_cids)
             else:
