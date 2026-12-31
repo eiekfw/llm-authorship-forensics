@@ -601,6 +601,11 @@ print(
     f"QWEN25_7B={QWEN25_7B_DIR is not None} | QWEN14B={QWEN14B_DIR is not None} | LORA_BUNDLE={LORA_BUNDLE_DIR is not None}",
     flush=True,
 )
+if LORA_BUNDLE_DIR is not None and not HAS_CUDA:
+    raise RuntimeError(
+        "FATAL: LoRA bundle is attached, but Kaggle Accelerator is set to None (CPU, VRAM=0.0GB)! "
+        "Open Kaggle right sidebar -> Session options -> Accelerator -> select 'GPU T4 x2' before Save & Run All!"
+    )
 """
         ),
         code_cell(
@@ -769,21 +774,12 @@ def calibrate_prompt_threshold(emb_tr, prompt_ids_tr: np.ndarray, folds_tr: np.n
     D = np.clip(1.0 - sim.astype(np.float64), 0.0, 2.0)
     np.fill_diagonal(D, 0.0); D = 0.5 * (D + D.T)
     Z = linkage(squareform(D, checks=False), method='average')
-    best_t, best_ari = 0.90, -1.0
-    grid = np.linspace(0.80, 0.94, 8) if issparse(emb_tr) else np.linspace(0.08, 0.86, 20)
+    best_t, best_ari = 0.88, -1.0
+    grid = np.linspace(0.80, 0.92, 13) if issparse(emb_tr) else np.linspace(0.08, 0.86, 20)
     for t in grid:
         raw = fcluster(Z, t=float(t), criterion='distance')
-        lbl = np.zeros(len(raw), dtype=int); nc = 1
-        for cid in np.unique(raw):
-            idx = np.where(raw == cid)[0]
-            if len(idx) <= 18: lbl[idx] = nc; nc += 1
-            else:
-                k = int(np.ceil(len(idx) / 18))
-                sl = fcluster(linkage(squareform(D[np.ix_(idx, idx)], checks=False), method='average'), t=k, criterion='maxclust')
-                for sc in np.unique(sl):
-                    si = idx[sl == sc]
-                    for st in range(0, len(si), 18): lbl[si[st:st+18]] = nc; nc += 1
-        ari = float(adjusted_rand_score(prompt_ids_tr, lbl))
+        # Score RAW unsplit UPGMA ARI so giant over-merged blobs (e.g. t=0.94 -> size 144) are NEVER chosen!
+        ari = float(adjusted_rand_score(prompt_ids_tr, raw))
         if ari > best_ari:
             best_ari, best_t = ari, float(t)
     true_coh = compute_cluster_cohesion(emb_tr, pd.Categorical(prompt_ids_tr).codes)
